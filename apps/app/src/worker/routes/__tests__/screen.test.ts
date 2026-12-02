@@ -162,6 +162,24 @@ describe("screen routes", () => {
     });
   });
 
+  it("refuses API keys for clipboard, direct and the screen socket before calling the bridge", async () => {
+    for (const path of ["/api/screen/clipboard", "/api/screen/direct"]) {
+      const res = await testApp().request(
+        path,
+        { method: "POST", headers: { "X-API-Key": "pk_live_x" }, body: "x" },
+        env,
+      );
+      expect(res.status).toBe(403);
+    }
+    const ws = await testApp().request(
+      "/api/screen/ws",
+      { headers: { upgrade: "websocket", "X-API-Key": "pk_live_x" } },
+      env,
+    );
+    expect(ws.status).toBe(403);
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
   describe("POST /direct", () => {
     it("403s a non-superuser before minting anything", async () => {
       superuserRow.mockResolvedValue({ isSuperuser: 0 });

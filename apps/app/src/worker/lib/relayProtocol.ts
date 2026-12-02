@@ -198,8 +198,12 @@ export const RELAY_HEADER = {
 /** Name of the per-user relay Durable Object instance. */
 export const relayObjectName = (userId: string): string => `user:${userId}`;
 
-/** Client streams the relay may open on the bridge (the only WS routes it has). */
-export const RELAY_STREAM_PATH = /^\/(attach|observe)\?pane=[^&\s]+$/;
+/**
+ * Client streams the relay may open on the bridge (the only WS routes it has):
+ * a pane's attach/observe stream, or an agent thread's record stream.
+ */
+export const RELAY_STREAM_PATH =
+  /^\/(?:(?:attach|observe)\?pane=[^&\s]+|thread\?session=[1-9][0-9]{0,19}(?:&after=[0-9]{1,16})?)$/;
 
 /** An HTTP request relayed to a machine's local bridge server. */
 export interface RelayRequest {

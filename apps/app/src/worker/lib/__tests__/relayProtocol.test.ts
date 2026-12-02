@@ -201,6 +201,17 @@ describe("stream path guard", () => {
     expect(RELAY_STREAM_PATH.test("/attach")).toBe(false);
     expect(RELAY_STREAM_PATH.test("//evil/attach?pane=p1")).toBe(false);
   });
+
+  it("allows a thread stream by session id, optionally resumed after a record", () => {
+    expect(RELAY_STREAM_PATH.test("/thread?session=12345")).toBe(true);
+    expect(RELAY_STREAM_PATH.test("/thread?session=12345&after=40")).toBe(true);
+    expect(RELAY_STREAM_PATH.test("/thread?session=0")).toBe(false);
+    expect(RELAY_STREAM_PATH.test("/thread?session=w1")).toBe(false);
+    expect(RELAY_STREAM_PATH.test("/thread?session=1&after=x")).toBe(false);
+    expect(RELAY_STREAM_PATH.test("/thread?session=1&after=2&x=y")).toBe(false);
+    expect(RELAY_STREAM_PATH.test("/thread?pane=1")).toBe(false);
+    expect(RELAY_STREAM_PATH.test("/threads?session=1")).toBe(false);
+  });
 });
 
 describe("machine credentials", () => {

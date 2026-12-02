@@ -53,6 +53,58 @@ export function agentPushMessage(
   };
 }
 
+// An agent thread (ATUR-9) finished a turn or waits for an approval. The bridge
+// sends its local session id; the relay prefixes it with the machine.
+export const threadEventSchema = z.object({
+  type: z.literal("thread"),
+  thread_id: z.string().min(1).max(64),
+  status: z.enum(["done", "blocked"]),
+  agent: optionalText(64),
+  title: optionalText(200),
+  // Kept whole: the phone answers the approval by this id.
+  approval_id: z.string().min(1).max(1024).nullish(),
+  approval_title: optionalText(300),
+  /** For "done": the finished turn's last record (ATUR-11), so the Worker reads that turn. */
+  turn_seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullish(),
+});
+export type ThreadEvent = z.infer<typeof threadEventSchema>;
+
+/** Category the app registers with "allow" and "deny" actions. */
+export const THREAD_APPROVAL_CATEGORY = "thread-approval";
+
+const AGENT_NAMES: Record<string, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  zai: "Z.ai",
+};
+
+/** Push payload for a thread event; `to` is filled per device. */
+export function threadPushMessage(event: ThreadEvent, label: string): Omit<ExpoPushMessage, "to"> {
+  const title = event.title || AGENT_NAMES[event.agent ?? ""] || "Agent thread";
+  const lead =
+    event.status === "blocked"
+      ? event.approval_title
+        ? `Approve? ${event.approval_title}`
+        : "Needs your approval"
+      : "Finished";
+  const blocked = event.status === "blocked" && !!event.approval_id;
+  return {
+    title,
+    body: `${lead} · ${label}`,
+    sound: "default",
+    priority: "high",
+    channelId: "agents",
+    ...(blocked ? { categoryId: THREAD_APPROVAL_CATEGORY } : {}),
+    data: {
+      type: "thread",
+      thread_id: event.thread_id,
+      status: event.status,
+      ...(event.approval_id ? { approval_id: event.approval_id } : {}),
+    },
+  };
+}
+
 export type AgentPushResult =
   | { ok: true; sent: number; devices: number; pruned: number }
   | { ok: false; error: string };
@@ -63,17 +115,46 @@ export type AgentPushResult =
  * `event.pane_id` is whatever id the client opens (prefixed for relay panes).
  * Dead Expo tokens are pruned. Delivery failure is reported, never thrown.
  */
-export async function pushAgentEvent(
+export function pushAgentEvent(
   db: DbClient,
   env: Env,
   userIds: string[],
   event: AgentEvent,
   label: string,
 ): Promise<AgentPushResult> {
+  return pushToUsers(db, env, userIds, agentPushMessage(event, label), {
+    status: event.status,
+    label,
+    id: event.pane_id,
+  });
+}
+
+/** Push a thread event (`thread_id` already machine-prefixed) to every device of `userIds`. */
+export function pushThreadEvent(
+  db: DbClient,
+  env: Env,
+  userIds: string[],
+  event: ThreadEvent,
+  label: string,
+): Promise<AgentPushResult> {
+  return pushToUsers(db, env, userIds, threadPushMessage(event, label), {
+    status: event.status,
+    label,
+    id: event.thread_id,
+  });
+}
+
+async function pushToUsers(
+  db: DbClient,
+  env: Env,
+  userIds: string[],
+  base: Omit<ExpoPushMessage, "to">,
+  log: { status: string; label: string; id: string },
+): Promise<AgentPushResult> {
   const tokens = await pushTokenRepo.tokensForUsers(db, userIds);
   if (tokens.length === 0) return { ok: true, sent: 0, devices: 0, pruned: 0 };
 
-  const base = agentPushMessage(event, label);
+  const { status, label, id } = log;
   let result;
   try {
     result = await sendExpoPush(
@@ -82,7 +163,7 @@ export async function pushAgentEvent(
     );
   } catch (err) {
     if (err instanceof ExpoPushError) {
-      console.error(`agent-event push failed (${label} ${event.pane_id}): ${err.message}`);
+      console.error(`agent-event push failed (${label} ${id}): ${err.message}`);
       return { ok: false, error: err.message };
     }
     throw err;
@@ -91,7 +172,7 @@ export async function pushAgentEvent(
 
   const sent = result.tickets.filter((t) => t.status === "ok").length;
   console.log(
-    `agent-event ${event.status} ${label} ${event.pane_id}: sent ${sent}/${tokens.length}, pruned ${result.deadTokens.length}`,
+    `agent-event ${status} ${label} ${id}: sent ${sent}/${tokens.length}, pruned ${result.deadTokens.length}`,
   );
   return { ok: true, sent, devices: tokens.length, pruned: result.deadTokens.length };
 }

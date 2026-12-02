@@ -11,6 +11,8 @@ export interface ExpoPushMessage {
   sound: "default";
   priority: "high";
   channelId: string;
+  /** Notification category: its actions (registered by the app) show as buttons. */
+  categoryId?: string;
   data: Record<string, unknown>;
 }
 

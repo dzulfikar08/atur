@@ -155,6 +155,9 @@ function AppStack({ status, hasCredential }: { status: SessionStatus; hasCredent
           <Stack.Screen name="my-issues" options={{ title: "My issues" }} />
           <Stack.Screen name="direct" options={{ title: "Direct connection" }} />
           <Stack.Screen name="pane/[paneId]" options={{ title: "" }} />
+          <Stack.Screen name="thread/[threadId]" options={{ title: "" }} />
+          <Stack.Screen name="automations" options={{ title: "Automations" }} />
+          <Stack.Screen name="automation/[id]" options={{ title: "" }} />
           <Stack.Screen name="screen" options={{ headerShown: false, animation: "fade" }} />
         </Stack.Protected>
         <Stack.Protected guard={authed && planBlocked}>

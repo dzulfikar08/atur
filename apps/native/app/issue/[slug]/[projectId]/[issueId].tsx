@@ -13,6 +13,7 @@ import { DateSheet } from "@/components/date-sheet";
 import { CommentComposer } from "@/components/comment-composer";
 import { KeyboardFrame } from "@/components/keyboard-frame";
 import { RichText } from "@/components/rich-text";
+import { useThreadCreate } from "@/components/thread/thread-create";
 import { IssueDetailSkeleton } from "@/components/skeletons";
 import {
   Avatar,
@@ -32,6 +33,7 @@ import {
 } from "@/components/ui";
 import {
   api,
+  request,
   type IssueActivity,
   type IssueDetail as IssueDetailData,
   type IssuePatch,
@@ -48,6 +50,7 @@ import {
 } from "@/lib/format";
 import { compareStates } from "@/lib/issue-query";
 import { splitProduct } from "@/lib/product";
+import { threadApi } from "@/lib/thread-api";
 import { priorityColor } from "@/theme";
 
 type SheetKind =
@@ -163,6 +166,40 @@ export default function IssueDetail() {
     enabled: loaded,
     staleTime: 5 * 60_000,
   });
+
+  // Machines that can run an agent thread for this issue (ATUR-11); shares the Panes tab's cache.
+  const threads = useQuery({
+    queryKey: ["threads"],
+    queryFn: threadApi.list,
+    enabled: loaded,
+    staleTime: 60_000,
+    retry: 1,
+  });
+  const threadMachines = threads.data?.machines.filter((m) => m.supported) ?? [];
+  // Whether finished turns post to the issue: said in the start sheet.
+  const reactions = useQuery({
+    queryKey: ["agent-session-settings", slug],
+    queryFn: () =>
+      request<{ on_done?: string }>(
+        `/api/workspaces/${encodeURIComponent(slug)}/agent-sessions/settings`,
+      ),
+    enabled: threadMachines.length > 0,
+    staleTime: 5 * 60_000,
+    retry: 1,
+  });
+  const issueData = issue.data;
+  const threadStart = useThreadCreate(
+    threadMachines,
+    issueData
+      ? {
+          id: issueData.id,
+          key: `${issueData.project_detail.identifier}-${issueData.sequence_id}`,
+          name: issueData.name,
+          updatedAt: issueData.updated_at,
+          review: reactions.data?.on_done === "review",
+        }
+      : undefined,
+  );
 
   const [sheet, setSheet] = useState<SheetKind>(null);
   const [editingTitle, setEditingTitle] = useState<string | null>(null);
@@ -490,6 +527,15 @@ export default function IssueDetail() {
             </View>
           </View>
 
+          {threadMachines.length > 0 ? (
+            <Button
+              variant="secondary"
+              icon="sparkles-outline"
+              label="Start agent thread"
+              onPress={threadStart.open}
+            />
+          ) : null}
+
           <SectionTitle title="Description" />
           {hasDescription ? (
             <RichText html={data.description_html} style={styles.description} />
@@ -707,6 +753,7 @@ export default function IssueDetail() {
         onPick={(value) => update.mutate({ target_date: value })}
         onClose={() => setSheet(null)}
       />
+      {threadStart.sheet}
     </SafeAreaView>
   );
 }

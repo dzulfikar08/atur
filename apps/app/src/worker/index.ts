@@ -3,6 +3,7 @@ import { runD1Backup } from "./services/backup";
 import { runDueDateReminders } from "./services/reminders";
 import { gcUnclaimedAttachments } from "./services/feedback_attachments";
 import { syncAll as syncThreadsInboxes } from "./services/threads";
+import { tick as runAutomations } from "./services/automations";
 import { getDb } from "./db/index";
 import { OAUTH_NAV_PATHS } from "./lib/oauth";
 import type { Env } from "./lib/env";
@@ -69,10 +70,20 @@ export default {
   // from users.user_timezone); 03:30 UTC dumps D1 to the atur-backups R2 bucket
   // (services/backup.ts); the hourly :15 run garbage-collects abandoned widget
   // uploads (feedback_attachments); every 10 minutes the CRM Threads inboxes
-  // pull new replies and mentions (services/threads.ts).
+  // pull new replies and mentions (services/threads.ts). The every-minute run
+  // drives automations (services/automations.ts: due schedules, issue
+  // triggers) and does the inbox pull on every tenth minute.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    if (controller.cron === "*/10 * * * *") {
-      ctx.waitUntil(syncThreadsInboxes(getDb(env.DB)));
+    if (controller.cron === "* * * * *") {
+      const db = getDb(env.DB);
+      ctx.waitUntil(
+        runAutomations(env, db, controller.scheduledTime).catch((e: unknown) => {
+          console.error("automations tick failed:", e);
+        }),
+      );
+      if (new Date(controller.scheduledTime).getUTCMinutes() % 10 === 0) {
+        ctx.waitUntil(syncThreadsInboxes(db));
+      }
       return;
     }
     if (controller.cron === "30 3 * * *") {

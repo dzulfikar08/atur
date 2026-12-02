@@ -203,6 +203,36 @@ describe("pane routes (DEV-32 per-pane authz)", () => {
     expect(await res.json()).toMatchObject({ error: "bridge refused" });
   });
 
+  it("an API key can't type into, open or split terminals, but can list and watch them", async () => {
+    bridgePanes = [{ pane_id: "p1", cwd: "/srv/acme" }];
+    isMember.mockResolvedValue(true);
+    const keys: Record<string, string>[] = [
+      { "X-API-Key": "pk_live_x" },
+      { Authorization: "Bearer pk_live_x" },
+      // An empty key header falls through to the cookie, as when signing in.
+      { "X-API-Key": "", Cookie: "plane-session=pk_live_x" },
+    ];
+    for (const key of keys) {
+      const calls: [string, RequestInit][] = [
+        ["/api/panes/attach?pane=p1", { headers: { upgrade: "websocket", ...key } }],
+        ["/api/panes/paste?pane=p1", { method: "POST", headers: key, body: "x" }],
+        [
+          "/api/panes/split",
+          { method: "POST", headers: key, body: JSON.stringify({ pane: "p1" }) },
+        ],
+        [
+          "/api/panes/workspaces",
+          { method: "POST", headers: key, body: JSON.stringify({ cwd: "/srv/acme" }) },
+        ],
+      ];
+      for (const [path, init] of calls) {
+        const res = await testApp().request(path, init, env);
+        expect(res.status).toBe(403);
+        expect(await res.text()).toMatch(/API keys can't/);
+      }
+    }
+  });
+
   it("attach by a non-member is 403 before any upgrade", async () => {
     bridgePanes = [{ pane_id: "p1", cwd: "/srv/acme" }];
     isMember.mockResolvedValue(false);

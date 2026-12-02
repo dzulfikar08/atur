@@ -12,6 +12,7 @@ import * as dealsRepo from "../../repositories/deals";
 import * as crmService from "../../services/crm";
 import * as threadsService from "../../services/threads";
 import * as issuesRepo from "../../repositories/issues";
+import * as issueActivitiesRepo from "../../repositories/activities";
 import * as companiesRepo from "../../repositories/companies";
 import * as companiesService from "../../services/companies";
 import * as factsRepo from "../../repositories/contact_facts";
@@ -2007,9 +2008,27 @@ async function handleToolRaw(
     case "update_issue": {
       const workspaceId = await getWorkspaceId(db, params.workspace as string, userId);
       const updates: Record<string, unknown> = { updatedAt: nowISO() };
+      // A state change goes into the activity trail, as in the web's update
+      // (issue automations read arrivals from it, ATUR-12).
+      let stateMove: { from: string | null; to: string } | null = null;
       if (params.state_id !== undefined) {
         // The new state must live in the named workspace before any write.
         await assertStateInWorkspace(db, params.state_id as string, workspaceId);
+        const [current] = await db
+          .select({ stateId: schema.issues.stateId })
+          .from(schema.issues)
+          .where(
+            and(
+              eq(schema.issues.id, params.issue_id as string),
+              eq(schema.issues.projectId, params.project_id as string),
+              eq(schema.issues.workspaceId, workspaceId),
+              isNull(schema.issues.deletedAt),
+            ),
+          )
+          .limit(1);
+        if (current && current.stateId !== params.state_id) {
+          stateMove = { from: current.stateId, to: params.state_id as string };
+        }
         updates.stateId = params.state_id;
         updates.completedAt = await issuesRepo.completedAtForState(db, params.state_id as string);
       }
@@ -2030,6 +2049,26 @@ async function handleToolRaw(
             isNull(schema.issues.deletedAt),
           ),
         );
+      if (stateMove) {
+        const names = await db
+          .select({ id: schema.states.id, name: schema.states.name })
+          .from(schema.states)
+          .where(
+            inArray(
+              schema.states.id,
+              [stateMove.from, stateMove.to].filter((x): x is string => x !== null),
+            ),
+          );
+        const name = (id: string | null) => names.find((n) => n.id === id)?.name ?? null;
+        await issueActivitiesRepo.create(db, {
+          verb: "updated",
+          field: "state",
+          oldValue: name(stateMove.from),
+          newValue: name(stateMove.to),
+          issueId: params.issue_id as string,
+          actorId: userId,
+        });
+      }
       return db
         .select()
         .from(schema.issues)

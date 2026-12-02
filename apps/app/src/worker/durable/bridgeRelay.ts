@@ -23,8 +23,13 @@ import {
   type RelayRequest,
   type RelayResponse,
 } from "../lib/relayProtocol";
-import { agentEventSchema, pushAgentEvent } from "../services/agentPush";
-import { recordSessionEvent } from "../services/agentSessions";
+import {
+  agentEventSchema,
+  pushAgentEvent,
+  pushThreadEvent,
+  threadEventSchema,
+} from "../services/agentPush";
+import { recordSessionEvent, recordThreadEvent } from "../services/agentSessions";
 import * as machines from "../services/bridgeMachines";
 
 // One BridgeRelay per user (`user:<userId>`). It holds the WebSocket of each of
@@ -444,15 +449,48 @@ export class BridgeRelay extends DurableObject<Env> {
 
   /** Agent event from a machine: push to the machine owner's devices only. */
   private async notify(att: BridgeAttachment, raw: unknown): Promise<void> {
+    if (typeof raw === "object" && raw !== null && (raw as { type?: unknown }).type === "thread") {
+      await this.notifyThread(att, raw);
+      return;
+    }
     const parsed = agentEventSchema.safeParse(raw);
     if (!parsed.success) return;
     // The pane id the app opens is the namespaced one, not the bridge-local id.
     const event = { ...parsed.data, pane_id: prefixPaneId(att.machineId, parsed.data.pane_id) };
-    await recordSessionEvent(getDb(this.env.DB), att.machineId, parsed.data);
+    await recordSessionEvent(getDb(this.env.DB), att.machineId, parsed.data, att.userId);
     try {
       await pushAgentEvent(getDb(this.env.DB), this.env, [att.userId], event, att.machineName);
     } catch (err) {
       console.error(`relay agent-event failed (${att.machineId}):`, err);
     }
+  }
+
+  /** Agent thread event (ATUR-9): the thread id the app opens is machine-prefixed like a pane's. */
+  private async notifyThread(att: BridgeAttachment, raw: unknown): Promise<void> {
+    const parsed = threadEventSchema.safeParse(raw);
+    if (!parsed.success) return;
+    const event = { ...parsed.data, thread_id: prefixPaneId(att.machineId, parsed.data.thread_id) };
+    try {
+      await pushThreadEvent(getDb(this.env.DB), this.env, [att.userId], event, att.machineName);
+    } catch (err) {
+      console.error(`relay thread event failed (${att.machineId}):`, err);
+    }
+    // A thread linked to an issue (ATUR-11) reacts there like a pane. After the
+    // push: "review" reads the turn back from the bridge, which takes a while.
+    await recordThreadEvent(
+      getDb(this.env.DB),
+      att.machineId,
+      att.userId,
+      parsed.data,
+      async (path) => {
+        const res = await this.request(att.machineId, { method: "GET", path });
+        if (res.status < 200 || res.status >= 300) return null;
+        try {
+          return JSON.parse(new TextDecoder().decode(res.body)) as unknown;
+        } catch {
+          return null;
+        }
+      },
+    );
   }
 }

@@ -7,7 +7,7 @@
  * testable; AgentEventWatcher owns polling and delivery.
  */
 import { open } from "node:fs/promises";
-import type { AgentStatus, PaneBackend, PaneSummary } from "./backend";
+import type { AgentStatus, PaneBackend, PaneSummary, ThreadBackend } from "./backend";
 import { DEFAULT_ATUR_URL } from "./connect";
 
 export type { AgentStatus } from "./backend";
@@ -211,6 +211,66 @@ export async function readSessionDetail(path: string, status: EventStatus): Prom
   }
 }
 
+/** What the Worker turns into a thread push (ATUR-9); `thread_id` is the bridge-local session id. */
+export interface ThreadEvent {
+  type: "thread";
+  thread_id: string;
+  status: EventStatus;
+  agent: string;
+  title: string | null;
+  approval_id: string | null;
+  approval_title: string | null;
+  /**
+   * For "done": the finished turn's last record (its `turnFinished`), so the
+   * Worker reads that turn even when a new prompt started another (ATUR-11).
+   */
+  turn_seq?: number | null;
+}
+
+/** Records read back looking for the finished turn's end. */
+const TURN_END_LOOKBACK = 64;
+
+/** Seq of the thread's last `turnFinished` (else its last record), or null. */
+export async function lastTurnSeq(threads: ThreadBackend, id: string): Promise<number | null> {
+  const page = await threads.threadHistory(id, Number.MAX_SAFE_INTEGER, TURN_END_LOOKBACK);
+  const records = page.records;
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (records[i]!.event.kind === "turnFinished") return records[i]!.seq;
+  }
+  return records.at(-1)?.seq ?? null;
+}
+
+/**
+ * The push event for a thread transition, from the thread's info read after it.
+ * Null for a "blocked" thread whose approvals were all answered meanwhile.
+ */
+export async function threadEvent(
+  threads: ThreadBackend,
+  t: AgentTransition,
+): Promise<ThreadEvent | null> {
+  const info = await threads.threadInfo(t.pane_id);
+  const approval = info.pending[0] ?? null;
+  if (t.status === "blocked" && !approval) return null;
+  let turnSeq: number | null = null;
+  if (t.status === "done") {
+    try {
+      turnSeq = await lastTurnSeq(threads, t.pane_id);
+    } catch (e) {
+      console.error(`agent-events: thread ${t.pane_id} history failed:`, e);
+    }
+  }
+  return {
+    type: "thread",
+    thread_id: t.pane_id,
+    status: t.status,
+    agent: info.agent,
+    title: info.title.trim() || null,
+    approval_id: t.status === "blocked" ? (approval?.id ?? null) : null,
+    approval_title: t.status === "blocked" ? (approval?.title ?? null) : null,
+    ...(t.status === "done" ? { turn_seq: turnSeq } : {}),
+  };
+}
+
 /** Delivery over the relay socket (see connect.ts) instead of HTTP. */
 export interface EventRelay {
   sendEvent(event: unknown): boolean;
@@ -218,6 +278,12 @@ export interface EventRelay {
 
 export class AgentEventWatcher {
   private readonly tracker: AgentStateTracker;
+  /** Agent threads, tracked by session id apart from panes (a separate id space). */
+  private readonly threadTracker: AgentStateTracker;
+  /** Approval id last pushed per thread while it stays blocked. */
+  private readonly approvalPushed = new Map<string, string>();
+  /** `pollThreads` revision of the last look at blocked threads' approvals. */
+  private threadRevision: string | null = null;
   private readonly pollMs: number;
   private readonly relay: EventRelay | null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -235,6 +301,7 @@ export class AgentEventWatcher {
     opts: { pollMs?: number; settleMs?: number; relay?: EventRelay } = {},
   ) {
     this.tracker = new AgentStateTracker({ settleMs: opts.settleMs });
+    this.threadTracker = new AgentStateTracker({ settleMs: opts.settleMs });
     this.pollMs = opts.pollMs ?? (Number(process.env.AGENT_POLL_MS) || 2000);
     this.relay = opts.relay ?? null;
   }
@@ -276,9 +343,82 @@ export class AgentEventWatcher {
       for (const t of this.tracker.observe([...byId.values()], Date.now())) {
         await this.send(t);
       }
+      await this.tickThreads();
     } finally {
       this.inFlight = false;
     }
+  }
+
+  /**
+   * Thread pushes travel only over the relay: the Worker's legacy HTTP route
+   * binds events to workspaces by pane cwd, which threads do not have.
+   */
+  private async tickThreads(): Promise<void> {
+    const threads = this.backend.threads;
+    if (!threads || !this.relay) return;
+    let poll: { revision: string; threads: { id: string; state: AgentStatus }[] };
+    try {
+      poll = await threads.pollThreads();
+    } catch {
+      return; // the pane poll above reports a server that is down
+    }
+    const tracked = poll.threads.map((s): TrackedPane => ({
+      pane_id: s.id,
+      agent: "thread",
+      agent_status: s.state,
+      cwd: null,
+      title: null,
+      session_path: null,
+    }));
+    // A thread that left "blocked" (or went away) asks afresh next time.
+    const blockedNow = new Set(poll.threads.filter((s) => s.state === "blocked").map((s) => s.id));
+    for (const id of this.approvalPushed.keys()) {
+      if (!blockedNow.has(id)) this.approvalPushed.delete(id);
+    }
+    const transitions = this.threadTracker.observe(tracked, Date.now());
+    for (const t of transitions) await this.sendThread(threads, t, null);
+
+    // A thread can stay "blocked" from one approval to the next (one answered,
+    // another already waiting): the state never changes, so look at its first
+    // pending approval, but only once something changed since the last look.
+    if (poll.revision === this.threadRevision) return;
+    this.threadRevision = poll.revision;
+    const fresh = new Set(transitions.map((t) => t.pane_id));
+    for (const [id, last] of this.approvalPushed) {
+      if (fresh.has(id)) continue;
+      const t: AgentTransition = {
+        pane_id: id,
+        status: "blocked",
+        agent: "thread",
+        cwd: null,
+        title: null,
+        session_path: null,
+      };
+      await this.sendThread(threads, t, last);
+    }
+  }
+
+  /** Pushes a thread transition; a "blocked" one only when its approval is not `skip`. */
+  private async sendThread(
+    threads: ThreadBackend,
+    t: AgentTransition,
+    skip: string | null,
+  ): Promise<void> {
+    let event: ThreadEvent | null;
+    try {
+      event = await threadEvent(threads, t);
+    } catch (e) {
+      console.error(`agent-events: thread ${t.pane_id} info failed:`, e);
+      return;
+    }
+    if (!event || (skip !== null && event.approval_id === skip)) return;
+    if (event.status === "blocked" && event.approval_id) {
+      this.approvalPushed.set(t.pane_id, event.approval_id);
+    }
+    const sent = this.relay?.sendEvent(event) ?? false;
+    console.log(
+      `agent-events: thread ${t.pane_id} ${t.status} → relay${sent ? "" : " (queued, offline)"}`,
+    );
   }
 
   private async send(t: AgentTransition): Promise<void> {

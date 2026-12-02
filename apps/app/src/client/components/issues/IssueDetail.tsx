@@ -4,6 +4,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, api, type Module, type TimeEntry } from "@/lib/api";
 import { resolveApiUrl, authHeaders } from "@/lib/native";
 import CustomFieldValues from "@/components/issues/CustomFieldValues";
+import IssueAgentThreads from "@/components/issues/IssueAgentThreads";
 import CommentEditor from "@/components/editor/CommentEditor";
 import CommentContent from "@/components/editor/CommentContent";
 import { Button } from "@/components/ui/button";
@@ -1066,6 +1067,10 @@ export default function IssueDetail() {
                 </Button>
               </div>
             )}
+
+            {/* Agent threads and terminals working on the issue (ATUR-11) */}
+            <Separator className="my-6" />
+            <IssueAgentThreads issueId={issue.id} slug={slug!} updatedAt={issue.updated_at} />
 
             {/* Relations Section */}
             <Separator className="my-6" />

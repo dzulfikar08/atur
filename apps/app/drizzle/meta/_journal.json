@@ -232,6 +232,27 @@
       "when": 1793373759883,
       "tag": "0032_agent_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1796172961977,
+      "tag": "0033_agent_session_kind",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796173739922,
+      "tag": "0034_agent_sessions_foreign_rows",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1796175772783,
+      "tag": "0035_automations",
+      "breakpoints": true
     }
   ]
 }

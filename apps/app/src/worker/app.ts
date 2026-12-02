@@ -47,6 +47,7 @@ import { ingestRoutes } from "./routes/ingest";
 import { feedbackAdminRoutes } from "./routes/feedback_admin";
 import { widgetRoutes } from "./routes/widget";
 import { paneRoutes } from "./routes/panes";
+import { agentThreadRoutes } from "./routes/agentThreads";
 import { agentSessionRoutes, workspaceAgentSessionRoutes } from "./routes/agentSessions";
 import { bridgeConnectRoutes } from "./routes/bridgeConnect";
 import { bridgeEventRoutes } from "./routes/bridgeEvents";
@@ -61,6 +62,7 @@ import { meRoutes } from "./routes/me";
 // /api/me sub-app, so mount it first (Hono resolves in mount order).
 import { noteRoutes } from "./routes/notes";
 import { machineRoutes } from "./routes/machines";
+import { automationHookRoutes, automationRoutes } from "./routes/automations";
 import { threadsRoutes } from "./routes/threads";
 import type { Env } from "./lib/env";
 
@@ -89,6 +91,8 @@ export function createApp(): Hono<{ Bindings: Env }> {
   // `atb_` token (customer relay), /agent-events the shared x-bridge-token.
   app.route("/api/bridge", bridgeConnectRoutes);
   app.route("/api/bridge", bridgeEventRoutes);
+  // Automation webhooks (ATUR-12): the HMAC signature is the credential.
+  app.route("/api/hooks/automations", automationHookRoutes);
 
   // Every /api/* route requires an authenticated session (cookie or bearer).
   // /auth/* (login/register) and /health are mounted outside /api and stay public.
@@ -161,6 +165,7 @@ export function createApp(): Hono<{ Bindings: Env }> {
   app.route("/api/workspaces/:slug/analytics", analyticsRoutes);
   app.route("/api/me/notes", noteRoutes);
   app.route("/api/me/machines", machineRoutes);
+  app.route("/api/me/automations", automationRoutes);
   app.route("/api/me", meRoutes);
   app.route("/api/workspaces/:slug/timesheet", timesheetRoutes);
   app.route("/api/workspaces/:slug/projects/:projectId/issues/:issueId/comments", commentRoutes);
@@ -176,6 +181,8 @@ export function createApp(): Hono<{ Bindings: Env }> {
   app.route("/api/workspaces/:slug/projects/:projectId/feedback-board", feedbackAdminRoutes);
   // Herdr execution-plane proxy: pane list + WS attach relay (ATUR-2).
   app.route("/api/panes", paneRoutes);
+  // Agent threads on the caller's machines, relayed to their bridges (ATUR-9).
+  app.route("/api/threads", agentThreadRoutes);
   app.route("/api/agent-sessions", agentSessionRoutes);
   // Desktop sharing (noVNC ↔ bridge wayvnc), superuser-only and audited.
   app.route("/api/screen", screenRoutes);

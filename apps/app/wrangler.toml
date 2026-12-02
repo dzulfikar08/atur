@@ -67,9 +67,10 @@ enabled = true
 
 # Daily 08:00 UTC cron → scheduled() sends due-date reminder emails to issue
 # followers. Daily 03:30 UTC cron → D1 dump to R2 (services/backup.ts). Hourly
-# :15 cron → GC of unclaimed widget/native uploads (2h TTL).
+# :15 cron → GC of unclaimed widget/native uploads (2h TTL). Every-minute cron →
+# automations (ATUR-12) and, every tenth minute, the CRM Threads inbox pull.
 [triggers]
-crons = ["0 8 * * *", "30 3 * * *", "15 * * * *", "*/10 * * * *"]
+crons = ["0 8 * * *", "30 3 * * *", "15 * * * *", "* * * * *"]
 
 [assets]
 directory = "./dist/client"

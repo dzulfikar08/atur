@@ -416,7 +416,12 @@ export const api = {
     ),
   listTimesheet: (
     slug: string,
-    params: { from?: string; to?: string; user_id?: string; project_id?: string },
+    params: {
+      from?: string;
+      to?: string;
+      user_id?: string;
+      project_id?: string;
+    },
   ) => {
     const qs = new URLSearchParams();
     if (params.from) qs.set("from", params.from);
@@ -499,10 +504,12 @@ export const api = {
       body: JSON.stringify(data),
     }),
   syncPolar: (slug: string) =>
-    apiFetch<{ ok: boolean; customers: number; subscriptions: number; orders: number }>(
-      `/workspaces/${slug}/polar/sync`,
-      { method: "POST" },
-    ),
+    apiFetch<{
+      ok: boolean;
+      customers: number;
+      subscriptions: number;
+      orders: number;
+    }>(`/workspaces/${slug}/polar/sync`, { method: "POST" }),
   listPolarLinks: (slug: string) =>
     apiFetch<{ results: PolarLink[] }>(`/workspaces/${slug}/polar/links`),
   listContactPolarLinks: (slug: string, contactId: string) =>
@@ -675,7 +682,13 @@ export const api = {
     }),
   createEmailVariant: (
     slug: string,
-    data: { purpose: string; name: string; subject: string; body: string; is_html?: boolean },
+    data: {
+      purpose: string;
+      name: string;
+      subject: string;
+      body: string;
+      is_html?: boolean;
+    },
   ) =>
     apiFetch<EmailVariant>(`/workspaces/${slug}/contacts/email-templates/variants/`, {
       method: "POST",
@@ -882,7 +895,38 @@ export const api = {
   linkAgentSession: (data: { pane_id: string; workspace: string; issue_id: string }) =>
     apiFetch<AgentSession>("/agent-sessions/link", { method: "PUT", body: JSON.stringify(data) }),
   unlinkAgentSession: (paneId: string) =>
-    apiFetch<void>(`/agent-sessions/link?pane=${encodeURIComponent(paneId)}`, { method: "DELETE" }),
+    apiFetch<void>(`/agent-sessions/link?pane=${encodeURIComponent(paneId)}`, {
+      method: "DELETE",
+    }),
+  /** Agent terminals and threads linked to one issue (newest activity first). */
+  listIssueAgentSessions: async (issueId: string) =>
+    (
+      await apiFetch<{ sessions: AgentSession[] }>(
+        `/agent-sessions?issue=${encodeURIComponent(issueId)}`,
+      )
+    ).sessions,
+  /** How agent events react on the workspace's linked issues. */
+  agentSessionSettings: (slug: string) =>
+    apiFetch<{ on_blocked: string; on_done: string }>(
+      `/workspaces/${slug}/agent-sessions/settings`,
+    ),
+  /** Agent threads and the machines that can start them (ATUR-9). */
+  listAgentThreads: () => apiFetch<AgentThreadList>("/threads"),
+  /** Start a thread that works on an issue (ATUR-11): the prompt is built from the issue. */
+  startIssueThread: (data: {
+    machine: string;
+    issue: string;
+    /** The issue's updated_at as shown: a start from an issue edited since is refused (409). */
+    issue_updated_at: string;
+    agent: string;
+    access: AgentThreadAccess;
+    project?: string;
+    prompt?: string;
+  }) =>
+    apiFetch<{ thread: AgentThreadSummary }>("/threads", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   /** Save an image on the pane's machine; returns the path to put in the prompt. */
   pastePaneImage: async (paneId: string, image: Blob): Promise<{ path: string; bytes: number }> => {
     const res = await fetch(`${API_BASE}/panes/paste?pane=${encodeURIComponent(paneId)}`, {
@@ -913,7 +957,40 @@ export const api = {
       body: JSON.stringify({ name }),
     }),
   revokeMachine: (id: string) =>
-    apiFetch<{ ok: true }>(`/me/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    apiFetch<{ ok: true }>(`/me/machines/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  // ── Automations (ATUR-12; Automations page) ──
+  listAutomations: () =>
+    apiFetch<{ automations: Automation[] }>("/me/automations").then((r) => r.automations),
+  /** A webhook automation's secret is in this response (and rotate's) only. */
+  createAutomation: (data: AutomationInput) =>
+    apiFetch<{ automation: Automation; secret: string | null }>("/me/automations", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  updateAutomation: (id: string, data: Partial<AutomationInput> & { enabled?: boolean }) =>
+    apiFetch<{ automation: Automation }>(`/me/automations/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }).then((r) => r.automation),
+  deleteAutomation: (id: string) =>
+    apiFetch<{ ok: true }>(`/me/automations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  runAutomation: (id: string) =>
+    apiFetch<{ run: AutomationRun | null; duplicate: boolean }>(
+      `/me/automations/${encodeURIComponent(id)}/run`,
+      { method: "POST" },
+    ),
+  rotateAutomationSecret: (id: string) =>
+    apiFetch<{ secret: string }>(`/me/automations/${encodeURIComponent(id)}/rotate-secret`, {
+      method: "POST",
+    }).then((r) => r.secret),
+  listAutomationRuns: (id: string) =>
+    apiFetch<{ runs: AutomationRun[] }>(`/me/automations/${encodeURIComponent(id)}/runs`).then(
+      (r) => r.runs,
+    ),
   // ── Workspace links (DEV-29 control-plane bindings; /admin/bindings) ──
   listWorkspaceLinks: () => apiFetch<{ results: WorkspaceLink[] }>("/workspaces/links"),
   updateWorkspaceLink: (workspace: string, data: WorkspaceLinkPatch) =>
@@ -961,6 +1038,9 @@ export interface AgentSession {
   state_at: number;
   source: "claim_comment" | "usage_hook" | "mcp" | "manual";
   ended_at: number | null;
+  title?: string | null;
+  /** "thread" for an agent thread (pane_id is then the thread id). */
+  kind?: "pane" | "thread";
   issue: {
     id: string;
     /** e.g. ATUR-12 */
@@ -974,8 +1054,100 @@ export interface AgentSession {
   };
 }
 
+export type AgentThreadAccess = "ask" | "edits" | "full";
+
+/** A thread as GET /api/threads lists it (id `<machine>~<session>`). */
+export interface AgentThreadSummary {
+  id: string;
+  project: string;
+  project_name: string;
+  directory: string;
+  agent: string;
+  title: string;
+  state: "idle" | "working" | "blocked" | "done";
+  live: boolean;
+}
+
+export interface AgentThreadMachine {
+  machine: string;
+  name: string;
+  supported: boolean;
+  projects: { id: string; name: string; directory: string; home: boolean }[];
+  agents: { agent: string; available: boolean; reason: string | null }[];
+}
+
+export interface AgentThreadList {
+  threads: AgentThreadSummary[];
+  machines: AgentThreadMachine[];
+}
+
 export interface PanesListResponse {
   panes: PaneListItem[];
+}
+
+// ── Automations (GET /api/me/automations; services/automations.ts) ──
+export type AutomationTrigger = "schedule" | "webhook" | "issue";
+export type AutomationScheduleConfig =
+  | { kind: "once"; at: number }
+  | { kind: "daily"; time: string; days: number[]; timezone: string };
+export interface AutomationWebhookConfig {
+  events: string[];
+  filters: { path: string; equals: string }[];
+  dedupe_path?: string;
+}
+export interface AutomationIssueConfig {
+  label_id: string;
+  state_id: string;
+}
+
+export interface AutomationRun {
+  id: string;
+  source: "schedule" | "webhook" | "issue" | "manual";
+  status: "running" | "started" | "missed" | "failed" | "filtered" | "throttled";
+  /** `<machine>~<session>` of the thread started or prompted. */
+  thread: string | null;
+  issue_id: string | null;
+  detail: string | null;
+  created_at: number;
+}
+
+export interface Automation {
+  id: string;
+  name: string;
+  enabled: boolean;
+  trigger: AutomationTrigger;
+  config: AutomationScheduleConfig | AutomationWebhookConfig | AutomationIssueConfig;
+  machine: string;
+  destination: "new" | "continue";
+  thread: string | null;
+  project: string | null;
+  agent: string;
+  model: string | null;
+  access: AgentThreadAccess;
+  prompt: string;
+  workspace_id: string | null;
+  project_id: string | null;
+  next_run_at: number | null;
+  last_run_at: number | null;
+  webhook_url: string | null;
+  created_at: number;
+  updated_at: number;
+  last_run: AutomationRun | null;
+}
+
+export interface AutomationInput {
+  name: string;
+  trigger: AutomationTrigger;
+  config: AutomationScheduleConfig | AutomationWebhookConfig | AutomationIssueConfig;
+  machine: string;
+  destination: "new" | "continue";
+  thread?: string | null;
+  project?: string | null;
+  agent: string;
+  access: AgentThreadAccess;
+  prompt: string;
+  workspace_id?: string;
+  project_id?: string;
 }
 
 // ── Bridge machines (GET /api/me/machines; snake_case wire format) ──
@@ -1154,7 +1326,13 @@ export interface Issue {
   /** Cross-project lists (My Issues, all workspaces) tag rows with their project key. */
   project_identifier?: string | null;
   // Enriched fields returned by list endpoints (issues.ts / me.ts):
-  state?: { id: string; name: string; color?: string; group: string; key?: string | null } | null;
+  state?: {
+    id: string;
+    name: string;
+    color?: string;
+    group: string;
+    key?: string | null;
+  } | null;
   labels?: { id: string; name: string; color?: string }[];
   assignees?: {
     id: string;
