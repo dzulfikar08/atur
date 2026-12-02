@@ -62,20 +62,24 @@ load to be captured; the widget only sees what happens after it runs.
 
 Attributes:
 
-| Attribute            | Meaning                                                                       |
-| -------------------- | ----------------------------------------------------------------------------- |
-| `data-atur-token`    | Board token (required).                                                       |
-| `data-app-version`   | Your release, attached to every report.                                       |
-| `data-atur-position` | `bottom-right` (default), `bottom-left`, `top-right`, `top-left`.             |
-| `data-atur-context`  | `off` disables all automatic context capture and the fetch/XHR/console hooks. |
+| Attribute            | Meaning                                                                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `data-atur-token`    | Board token (required).                                                                                                        |
+| `data-app-version`   | Your release, attached to every report.                                                                                        |
+| `data-atur-position` | `bottom-right` (default), `bottom-left`, `top-right`, `top-left`.                                                              |
+| `data-atur-context`  | `off` disables all automatic context capture and the fetch/XHR/console hooks.                                                  |
+| `data-atur-launcher` | `off` hides the round button; open the panel from your own UI with `Atur.open()`.                                              |
+| `data-atur-lang`     | `en` or `id`. Default: the page's `<html lang>` when the panel renders, else the browser's language; anything else is English. |
 
 The panel has three modes — **Feedback** (idea), **Report a bug** and **Get help** (both create
-tickets) — a **Capture screenshot** button and **Attach file** (PNG/JPEG/WebP/GIF/PDF/text, 10 MB,
+tickets) — a **Capture screenshot** button and **Attach file** (PNG/JPEG/WebP/GIF/PDF/text, and `.fit` activity files checked by their header, 10 MB,
 up to 5). Screenshots render the visible viewport client-side by serializing the DOM into an SVG
 (no library, no prompt); when the browser can't rasterize the page it falls back to a single
 `getDisplayMedia` frame, which shows the browser's own consent prompt.
 
-JavaScript API: `Atur.identify(user)`, `Atur.open("idea" | "bug" | "help")`, `Atur.close()`.
+JavaScript API: `Atur.identify(user)`, `Atur.open("idea" | "bug" | "help")`, `Atur.close()`,
+`Atur.setLanguage("id" | "en" | "")` (`""` follows `<html lang>` again). `Atur.open()` may be called from your own
+button's click handler: that click does not count as a click outside the panel.
 Calls made before the script loads can be queued: `Atur.q.push(["identify", { … }])`.
 
 ### Automatic context
@@ -110,6 +114,37 @@ const signature = crypto
 Without a secret on the board, or with a missing/invalid signature, the email is stored as typed but
 marked unverified (see Portal). Rotating the secret invalidates old signatures immediately;
 removing it makes every email unverified.
+
+## Signed-in API (your own feedback page)
+
+For a host app that shows ideas, the person's reports and the changelog inside its own UI (JoyoFit web:
+`app.fit.joyorogo.com/issues`). Your **server** calls these on behalf of someone it has signed in; never the browser.
+Every request carries a short-lived signature made with the board's identify secret:
+
+| Header              | Value                                                                           |
+| ------------------- | ------------------------------------------------------------------------------- |
+| `X-Atur-User-Id`    | your user id                                                                    |
+| `X-Atur-User-Email` | their email (lowercased before signing)                                         |
+| `X-Atur-User-Name`  | optional, `encodeURIComponent`                                                  |
+| `X-Atur-Expires`    | unix seconds, now to now + 300                                                  |
+| `X-Atur-Signature`  | `hex(HMAC-SHA256(secret, "me:" + id + ":" + lowercased email + ":" + expires))` |
+
+The `me:` prefix and the expiry mean a widget signature cannot open this API. Missing, wrong or expired: `401`; a board
+without an identify secret: `403`. No portal session is created.
+
+| Route (under `/api/feedback/<token>`) | What                                                                                                                                                 |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /me/items`                      | `{ title, description?, kind: idea\|bug\|question, context?, attachment_ids? }`: file as this person, verified (a bug/question becomes their ticket) |
+| `GET /me/board`                       | board + ideas, `voted` for this email                                                                                                                |
+| `GET /me/items/<id>`                  | one idea with its public comments                                                                                                                    |
+| `POST /me/items/<id>/votes`           | toggle this email's vote → `{ voted, count }`                                                                                                        |
+| `POST /me/items/<id>/comments`        | `{ body }` (plain text, ≤ 4000)                                                                                                                      |
+| `GET /me/reports`                     | `{ tickets, ideas, unverified }`: what this email filed                                                                                              |
+| `GET /me/tickets/<seq>[?project=]`    | a ticket of theirs with its public thread as text (`from: "you" \| "team"`, staff by display name only)                                              |
+| `POST /me/tickets/<seq>/comments`     | `{ body }`: reply on their ticket (a public comment by them)                                                                                         |
+| `GET /me/changelog`                   | completed ideas of the workspace                                                                                                                     |
+
+Votes and comments are rate limited per email (30 and 20 a minute).
 
 ## Submit from anywhere (native app, scripts)
 
