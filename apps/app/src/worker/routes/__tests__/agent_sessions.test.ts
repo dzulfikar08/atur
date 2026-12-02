@@ -7,6 +7,7 @@ import { snakeCaseMiddleware } from "../../middleware/snakecase";
 import { createTestDb, sqliteSupported, type TestDb } from "../../test/sqliteD1";
 import { agentSessionRoutes, workspaceAgentSessionRoutes } from "../agentSessions";
 import { bridgeEventRoutes } from "../bridgeEvents";
+import foreignRowsMigration from "../../../../drizzle/0034_agent_sessions_foreign_rows.sql?raw";
 
 const NOW = "2026-10-30T00:00:00.000Z";
 const I1 = "11111111-1111-4111-8111-111111111111";
@@ -178,5 +179,143 @@ describe.skipIf(!sqliteSupported)("agent session routes", () => {
     const comments = await t.db.select().from(schema.issueComments);
     expect(comments).toHaveLength(1);
     expect(comments[0]!.commentHtml).toContain("Which db?");
+  });
+
+  it("unlink and end act only on the row the caller can see, never on another user's exact row", async () => {
+    const I9 = "99999999-9999-4999-8999-999999999999";
+    await t.db.insert(schema.projects).values({
+      id: "pr-b",
+      name: "Theirs",
+      identifier: "THR",
+      workspaceId: "ws-b",
+    });
+    await t.db.insert(schema.issues).values({
+      id: I9,
+      name: "B's issue",
+      sequenceId: 1,
+      projectId: "pr-b",
+      workspaceId: "ws-b",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    type Insert = typeof schema.agentSessions.$inferInsert;
+    const row = (
+      over: Partial<Insert> & Pick<Insert, "id" | "workspaceId" | "projectId" | "issueId">,
+    ): Insert => ({
+      paneId: "4242",
+      state: "working",
+      stateAt: 1,
+      source: "manual",
+      createdAt: 1,
+      updatedAt: 1,
+      ...over,
+    });
+    await t.db.insert(schema.agentSessions).values([
+      // u1's thread on u1's machine m1, in u1's workspace.
+      row({
+        id: "a-row",
+        machineId: "m1",
+        kind: "thread",
+        workspaceId: "ws-a",
+        projectId: "pr-a",
+        issueId: I1,
+        linkedById: "u1",
+      }),
+      // u2's bare claim of the same pane id, in u2's workspace.
+      row({
+        id: "b-row",
+        machineId: "",
+        source: "claim_comment",
+        workspaceId: "ws-b",
+        projectId: "pr-b",
+        issueId: I9,
+        linkedById: "u2",
+      }),
+    ]);
+    caller = "u2";
+    expect((await call("POST", "/api/agent-sessions/end", { pane_id: "m1~4242" })).status).toBe(
+      200,
+    );
+    expect((await call("DELETE", "/api/agent-sessions/link?pane=m1~4242")).status).toBe(204);
+    const rows = await t.db.select().from(schema.agentSessions);
+    // u2 only touched u2's own row; u1's row is untouched.
+    expect(rows.map((r) => r.id)).toEqual(["a-row"]);
+    expect(rows[0]).toMatchObject({ endedAt: null, state: "working" });
+  });
+
+  it("migration 0034 ends links on a machine that its owner didn't make", async () => {
+    await t.db.insert(schema.bridgeMachines).values({
+      id: "m9",
+      userId: "u2",
+      name: "Theirs",
+      tokenHash: "h9",
+      createdAt: NOW,
+    });
+    const row = (id: string, machineId: string, linkedById: string | null) => ({
+      id,
+      paneId: id,
+      machineId,
+      linkedById,
+      workspaceId: "ws-a",
+      projectId: "pr-a",
+      issueId: I1,
+      state: "working",
+      stateAt: 1,
+      source: "manual",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    await t.db
+      .insert(schema.agentSessions)
+      .values([
+        row("own", "m1", "u1"),
+        row("foreign", "m1", "u2"),
+        row("nobody", "m9", null),
+        row("gone-machine", "mx", "u1"),
+        row("bare", "", "u2"),
+      ]);
+    t.sqlite.exec(foreignRowsMigration);
+    const rows = await t.db.select().from(schema.agentSessions);
+    const ended = Object.fromEntries(rows.map((r) => [r.id, r.endedAt !== null]));
+    expect(ended).toEqual({
+      own: false,
+      foreign: true,
+      nobody: true,
+      "gone-machine": true,
+      bare: false,
+    });
+    const foreign = rows.find((r) => r.id === "foreign")!;
+    expect(foreign.state).toBe("idle");
+    expect(foreign.stateAt).toBe(foreign.endedAt);
+    expect(foreign.stateAt).toBeGreaterThan(1);
+  });
+
+  it("the usage hook's bare pane id still ends and unlinks its row once bound to a machine", async () => {
+    // The hook links a bare id; the pane turns out to be on u1's machine m1.
+    expect((await link({ pane_id: "p7", source: "usage_hook" })).status).toBe(200);
+    expect((await call("GET", "/api/agent-sessions?pane=m1~p7")).status).toBe(200);
+    let [row] = await t.db.select().from(schema.agentSessions);
+    expect(row).toMatchObject({ machineId: "m1", paneId: "p7", endedAt: null });
+
+    // Another user's bare-id /end and unlink can't touch it (even as a workspace member).
+    await t.db
+      .insert(schema.workspaceMembers)
+      .values({ id: "wm-u2", workspaceId: "ws-a", memberId: "u2" } as never);
+    caller = "u2";
+    expect(await (await call("POST", "/api/agent-sessions/end", { pane_id: "p7" })).json()).toEqual(
+      { ended: false },
+    );
+    expect((await call("DELETE", "/api/agent-sessions/link?pane=p7")).status).toBe(204);
+    [row] = await t.db.select().from(schema.agentSessions);
+    expect(row).toMatchObject({ endedAt: null });
+
+    caller = "u1";
+    expect(await (await call("POST", "/api/agent-sessions/end", { pane_id: "p7" })).json()).toEqual(
+      { ended: true },
+    );
+    [row] = await t.db.select().from(schema.agentSessions);
+    expect(row!.endedAt).not.toBeNull();
+    expect((await call("DELETE", "/api/agent-sessions/link?pane=p7")).status).toBe(204);
+    expect(await t.db.select().from(schema.agentSessions)).toHaveLength(0);
   });
 });

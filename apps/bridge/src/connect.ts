@@ -36,8 +36,11 @@ const ANNOUNCE_AFTER_MS = 1_500;
  * Whether a text frame may be dropped under backpressure. Attach frames are
  * full-state. On /observe only the screen-parser `blocks`/`raw` replacements
  * are: transcript frames (`append`, `older`, ...) are deltas and must arrive.
+ * Nothing on /thread is: its records are deltas, and a dropped one would leave
+ * a hole the phone only notices (and refills with `after`) on its next reconnect.
  */
-function skippableFrame(pathname: string, text: string): boolean {
+export function skippableFrame(pathname: string, text: string): boolean {
+  if (pathname === "/thread") return false;
   if (pathname !== "/observe") return true;
   return text.startsWith('{"type":"blocks"') || text.startsWith('{"type":"raw"');
 }

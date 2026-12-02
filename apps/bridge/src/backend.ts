@@ -5,6 +5,19 @@
  * learn which backend is underneath.
  */
 import type { GridSize } from "./sizer";
+import type {
+  AccessName,
+  AgentName,
+  DecisionName,
+  ThreadInfoJson,
+  ThreadLinkJson,
+  ThreadListJson,
+  ThreadOpenedJson,
+  ThreadPageJson,
+  ThreadRecordJson,
+  ThreadState,
+  ThreadSummaryJson,
+} from "./thread-json";
 
 export type AgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 
@@ -56,6 +69,14 @@ export class InputError extends Error {
   }
 }
 
+/** The terminal server cannot run agent threads (another backend, an older or agent-less server). */
+export class ThreadsUnsupportedError extends Error {
+  constructor(message = "agent threads need an Atur Terminal server that can start an agent") {
+    super(message);
+    this.name = "ThreadsUnsupportedError";
+  }
+}
+
 export type SplitDirection = "right" | "down";
 
 /** A herdr workspace / tmux session / Atur Terminal project, folded from its panes. */
@@ -89,6 +110,70 @@ export function workspacesOf(panes: readonly PaneSummary[]): WorkspaceSummary[] 
     }
   }
   return [...byId.values()];
+}
+
+export interface StartThreadOptions {
+  /** Project uuid; the server's Home project when absent. */
+  project?: string;
+  agent: Exclude<AgentName, "other">;
+  model?: string;
+  access: AccessName;
+  prompt: string;
+  /** What the thread works on (an Atur issue); checked by threads.ts. */
+  link?: ThreadLinkJson;
+}
+
+export interface ThreadStreamHandlers {
+  /** The thread's state and latest records; called once, before any `onRecords`. */
+  onOpened(opened: ThreadOpenedJson): void;
+  /** Records after the ones already delivered, in order. */
+  /**
+   * Records after the ones already delivered, in order. `ack` tells the server
+   * they were consumed; it sends more only after that, so call it once they are
+   * on their way to the client (not merely buffered without bound).
+   */
+  onRecords(records: ThreadRecordJson[], ack: () => void): void;
+  /** The channel ended (thread moved to a terminal, ended, server gone); empty reason = normal end. */
+  onClosed(reason: string): void;
+  /** The stream broke without the thread ending (connection to the server lost): reopen with `after`. */
+  onLost(message: string): void;
+}
+
+export interface ThreadSubscription {
+  close(): void;
+}
+
+/**
+ * Agent threads (Atur Terminal sessions that drive a coding agent through its
+ * protocol). Thread ids are the server's decimal session ids. Unknown ids throw
+ * PaneGoneError, invalid input InputError.
+ */
+export interface ThreadBackend {
+  listThreads(): Promise<ThreadListJson>;
+  startThread(opts: StartThreadOptions): Promise<ThreadSummaryJson>;
+  threadHistory(id: string, before: number, max: number): Promise<ThreadPageJson>;
+  promptThread(id: string, text: string): Promise<void>;
+  interruptThread(id: string): Promise<void>;
+  answerThread(id: string, approval: string, decision: DecisionName): Promise<void>;
+  /** Links the thread to an issue, or unlinks it with null. */
+  setThreadLink(id: string, link: ThreadLinkJson | null): Promise<void>;
+  /** An image the thread's records refer to, or its thumbnail, as WebP bytes. */
+  threadImage(id: string, hash: string, thumbnail: boolean): Promise<Uint8Array>;
+  /** Opens the thread's record stream; `after` is the last record the client has. */
+  openThread(
+    id: string,
+    after: number | null,
+    handlers: ThreadStreamHandlers,
+  ): Promise<ThreadSubscription>;
+  /**
+   * The current activity state of every thread, from cached state (cheap; for
+   * the event poller). `revision` changes whenever activity changes or an
+   * approval was answered through this backend: only then can a thread that
+   * stays blocked be waiting for a different approval.
+   */
+  pollThreads(): Promise<{ revision: string; threads: { id: string; state: ThreadState }[] }>;
+  /** Title, agent and pending approvals of one thread (opens it briefly). */
+  threadInfo(id: string): Promise<ThreadInfoJson>;
 }
 
 export interface PaneBackend {
@@ -125,6 +210,8 @@ export interface PaneBackend {
    * its server to do that (Atur Terminal) returns a promise; a caller about to exit awaits it.
    */
   stop(): void | Promise<void>;
+  /** Agent threads; absent on backends without them (herdr, tmux). */
+  readonly threads?: ThreadBackend;
 }
 
 /** herdr socket path; shared by the herdr client and backend auto-detection. */

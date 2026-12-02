@@ -3,6 +3,11 @@ import * as Notifications from "expo-notifications";
 import { useEffect, useState } from "react";
 import { Platform } from "react-native";
 
+import {
+  THREAD_ACTION_ALLOW,
+  THREAD_ACTION_DENY,
+  THREAD_APPROVAL_CATEGORY,
+} from "@/lib/agent-notification";
 import { api } from "@/lib/api";
 import {
   clearAgentAlertsLocal,
@@ -43,6 +48,29 @@ async function ensureChannel(): Promise<void> {
     name: "Agent alerts",
     importance: Notifications.AndroidImportance.HIGH,
   });
+}
+
+/**
+ * The "thread-approval" category the Worker puts on blocked-thread pushes:
+ * Allow / Deny buttons answer the approval (components/agent-notifications.tsx
+ * posts the answer). They bring the app up: a killed app runs no JavaScript
+ * for a background action, so the answer would be lost. Registering again
+ * replaces it, so this runs on every start.
+ */
+export async function registerThreadApprovalCategory(): Promise<void> {
+  if (!platform) return;
+  await Notifications.setNotificationCategoryAsync(THREAD_APPROVAL_CATEGORY, [
+    {
+      identifier: THREAD_ACTION_ALLOW,
+      buttonTitle: "Allow",
+      options: { opensAppToForeground: true },
+    },
+    {
+      identifier: THREAD_ACTION_DENY,
+      buttonTitle: "Deny",
+      options: { opensAppToForeground: true, isDestructive: true },
+    },
+  ]);
 }
 
 async function fetchPushToken(): Promise<string> {

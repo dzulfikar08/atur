@@ -17,6 +17,7 @@ import type {
 import { isWorkspaceMember, findMembership } from "../repositories/members";
 import { normalizeAbsolutePath } from "../lib/panePaths";
 import * as machines from "../services/bridgeMachines";
+import { requireSignedIn } from "../lib/signedIn";
 
 // Herdr execution-plane proxy (ATUR-2). The bridge daemon (apps/bridge) runs
 // on the dev box and owns the real terminal panes; these routes relay its JSON
@@ -289,6 +290,7 @@ async function isMemberOfSlug(db: DbClient, slug: string, userId: string): Promi
 }
 
 paneRoutes.get("/attach", async (c) => {
+  requireSignedIn(c, "type into terminals");
   const pane = c.req.query("pane");
   if (!pane) throw new HTTPException(400, { message: "pane is required" });
   // The relay below answers with a WebSocket; without an upgrade request
@@ -410,6 +412,7 @@ const MAX_PASTE_BYTES = 20 * 1024 * 1024;
 const MAX_RELAY_PASTE_BYTES = 10 * 1024 * 1024;
 
 paneRoutes.post("/paste", async (c) => {
+  requireSignedIn(c, "type into terminals");
   const pane = c.req.query("pane");
   if (!pane) throw new HTTPException(400, { message: "pane is required" });
   const user = c.get("user");
@@ -758,6 +761,7 @@ async function authorizePane(
 }
 
 paneRoutes.post("/split", async (c) => {
+  requireSignedIn(c, "open terminals");
   const body = await readJsonBody(c);
   const pane = requiredString(body, "pane");
   const direction = body.direction;
@@ -788,6 +792,7 @@ paneRoutes.post("/close", async (c) => {
 });
 
 paneRoutes.post("/workspaces", async (c) => {
+  requireSignedIn(c, "open terminals");
   const body = await readJsonBody(c);
   const cwd = normalizeAbsolutePath(requiredString(body, "cwd"));
   if (!cwd) throw new HTTPException(400, { message: "cwd must be an absolute path" });

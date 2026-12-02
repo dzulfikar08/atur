@@ -15,6 +15,8 @@
 export const PROTOCOL_VERSION = 2;
 /** Features offered by the server's hello reply. Numbers are permanent. */
 export const FEATURE_TERMINAL_INPUT = 1;
+/** `RequestBody::Agent`: agent threads next to terminal sessions. */
+export const FEATURE_AGENT_THREADS = 6;
 export const CONTROL = 0;
 const HEADER_LEN = 11;
 export const MAX_FRAME = 16 * 1024 * 1024;
@@ -22,6 +24,8 @@ export const MAX_FRAME = 16 * 1024 * 1024;
 export const MAX_INPUT = 1024 * 1024;
 /** History pages hold 1 through 500 rows. */
 export const MAX_HISTORY_ROWS = 500;
+/** The most records in one thread message or history page. */
+export const MAX_THREAD_RECORDS = 512;
 
 /** Message kinds (the frame header's last byte). */
 export const Kind = {
@@ -45,6 +49,8 @@ export const Kind = {
   SessionMetadata: 20,
   FilesChanged: 21,
   TerminalInput: 23,
+  ThreadRecords: 26,
+  ThreadClosed: 27,
 } as const;
 
 /** `Changed` topics: what to refetch. */
@@ -55,6 +61,7 @@ const Req = {
   ListSessions: 1,
   ReadCatalog: 2,
   MutateProject: 3,
+  ListProjectSessions: 4,
   CreateSession: 5,
   EndSession: 6,
   Detach: 8,
@@ -65,6 +72,22 @@ const Req = {
   SyncSessionReferences: 21,
   WriteInput: 29,
   AttachWithoutResize: 39,
+  Agent: 48,
+} as const;
+
+/** `AgentRequest` variants. */
+const AgentReq = {
+  ListAgents: 0,
+  Start: 1,
+  Open: 2,
+  History: 3,
+  Prompt: 4,
+  Interrupt: 5,
+  Answer: 6,
+  OpenInTerminal: 7,
+  FromTerminal: 8,
+  SetLink: 9,
+  Blob: 10,
 } as const;
 
 /** Reply variants this client reads. */
@@ -72,6 +95,7 @@ export const Rep = {
   Sessions: 0,
   Catalog: 1,
   ProjectMutated: 2,
+  ProjectSessions: 3,
   SessionCreated: 4,
   SessionEnded: 5,
   Detached: 6,
@@ -83,6 +107,7 @@ export const Rep = {
   SessionReferencesSynced: 21,
   Activity: 25,
   InputWritten: 29,
+  Agent: 42,
 } as const;
 
 /** `ErrorReply.code` numbers. */
@@ -683,7 +708,125 @@ export const requests = {
         .null()
         .null();
     }),
+  /** A project's sessions, terminals and agent threads; `after` pages, `revision` pins the list. */
+  listProjectSessions: (id: number, project: string, after: string | null, revision: U64 | null) =>
+    request(id, (w) => {
+      fields(w, Req.ListProjectSessions, [
+        (x) => x.bytes(uuidBytes(project)),
+        after === null ? null : (x) => x.uint(sessionNumber(after)),
+        revision === null ? null : (x) => x.uint(revision),
+      ]);
+    }),
+  agentListAgents: (id: number) => agent(id, AgentReq.ListAgents, []),
+  agentStart: (id: number, start: StartThread) =>
+    agent(id, AgentReq.Start, [
+      (x) => {
+        const opt = (value: string | null) =>
+          value === null ? null : (y: CborWriter) => y.str(value);
+        fields(x, null, [
+          (y) => y.bytes(uuidBytes(start.project)),
+          (y) => y.bytes(uuidBytes(start.operation)),
+          (y) => y.bytes(utf8.encode(start.directory)),
+          (y) => y.uint(start.provider),
+          opt(start.model),
+          (y) => y.uint(start.access),
+          opt(start.resume),
+          opt(start.prompt),
+          start.link ? (y) => writeLink(y, start.link!) : null,
+        ]);
+      },
+    ]),
+  agentOpen: (id: number, session: string, recent: number, after: U64 | null) =>
+    agent(id, AgentReq.Open, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.uint(recent),
+      after === null ? null : (x) => x.uint(after),
+    ]),
+  agentHistory: (id: number, session: string, before: U64, max: number) =>
+    agent(id, AgentReq.History, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.uint(before),
+      (x) => x.uint(max),
+    ]),
+  agentPrompt: (id: number, session: string, text: string) =>
+    agent(id, AgentReq.Prompt, [(x) => x.uint(sessionNumber(session)), (x) => x.str(text)]),
+  agentInterrupt: (id: number, session: string) =>
+    agent(id, AgentReq.Interrupt, [(x) => x.uint(sessionNumber(session))]),
+  agentAnswer: (id: number, session: string, approval: string, decision: number) =>
+    agent(id, AgentReq.Answer, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.str(approval),
+      (x) => x.uint(decision),
+    ]),
+  /** `SetLink { session, link }`: links the thread to an issue, or unlinks it with null. */
+  agentSetLink: (id: number, session: string, link: ThreadLinkWire | null) =>
+    agent(id, AgentReq.SetLink, [
+      (x) => x.uint(sessionNumber(session)),
+      link === null ? null : (x) => writeLink(x, link),
+    ]),
+  /** `Blob { session, hash, thumbnail, offset }`: up to 1 MiB of a thread's image (WebP). */
+  agentBlob: (id: number, session: string, hash: string, thumbnail: boolean, offset: number) =>
+    agent(id, AgentReq.Blob, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.str(hash),
+      (x) => x.bool(thumbnail),
+      (x) => x.uint(offset),
+    ]),
 };
+
+/** `ThreadLink` = `[label, title, url]`. */
+function writeLink(w: CborWriter, link: ThreadLinkWire): void {
+  w.array(3).str(link.label).str(link.title).str(link.url);
+}
+
+/** `StartThread`; enum fields are their wire numbers (`AgentProvider`, `AgentAccess`). */
+export interface StartThread {
+  project: string;
+  operation: string;
+  directory: string;
+  provider: number;
+  model: string | null;
+  access: number;
+  resume: string | null;
+  prompt: string | null;
+  /** Field #8: what the thread works on (an Atur issue); absent = none. */
+  link?: ThreadLinkWire | null;
+}
+
+/** `ThreadLink`: what a thread works on outside it, such as an issue. */
+export interface ThreadLinkWire {
+  /** A short name such as the issue key (`ATUR-11`): 1 to 64 bytes. */
+  label: string;
+  /** Up to 512 bytes. */
+  title: string;
+  /** Always `https://`, up to 2048 bytes. */
+  url: string;
+}
+
+type FieldWriter = ((w: CborWriter) => unknown) | null;
+
+/**
+ * A struct (`variant` null) or a derived enum variant's fields. `null` is a
+ * `None`: written as null between fields, left out at the end, as Muxy does.
+ */
+function fields(w: CborWriter, variant: number | null, values: FieldWriter[]): void {
+  let n = values.length;
+  while (n > 0 && values[n - 1] === null) n--;
+  if (variant === null) w.array(n);
+  else w.variant(variant, n);
+  for (const write of values.slice(0, n)) {
+    if (write === null) w.null();
+    else write(w);
+  }
+}
+
+/** `RequestBody::Agent(AgentRequest::<variant>(...))`. */
+function agent(id: number, variant: number, values: FieldWriter[]): Uint8Array {
+  return request(id, (w) => {
+    w.variant(Req.Agent, 1);
+    fields(w, variant, values);
+  });
+}
 
 /** `FrameAck`: tells the server a pushed frame was consumed (it stops sending without acks). */
 export function frameAck(channel: number, seq: U64): Uint8Array {
@@ -872,8 +1015,228 @@ function screenOf(v: Cbor): ScreenSnapshot {
   return { size: size(f[1] as Cbor), rows: decodeRows(f[2] as Cbor, "screen rows") };
 }
 
+// ── Agent threads ─────────────────────────────────────────────────────────
+
+/**
+ * A C-like open enum: a bare number. A newer build may write an unknown
+ * variant with a value as `[number, value]`; only its number is kept.
+ */
+export function openNumber(v: Cbor | undefined, what: string): number {
+  if (Array.isArray(v)) return num(v[0] as Cbor, what);
+  return num(v as Cbor, what);
+}
+
+/** A project's session as `ListProjectSessions` reports it; `thread` is set for agent threads. */
+export interface ProjectSession {
+  info: SessionInfo;
+  /** `SessionStatus`: 0 starting, 1 live, 2 ended, 3 unavailable. */
+  status: number;
+  attached: boolean;
+  thread: { provider: number; title: string } | null;
+}
+
+export interface ProjectSessionsPage {
+  revision: U64;
+  sessions: ProjectSession[];
+  /** Last session of this page when more follow. */
+  next: string | null;
+}
+
+export interface AgentOption {
+  provider: number;
+  available: boolean;
+  reason: string | null;
+}
+
+/** `ThreadRecord`; the event stays CBOR (see thread-json.ts). */
+export interface ThreadRecordWire {
+  seq: U64;
+  time: U64;
+  event: Cbor;
+}
+
+export interface ApprovalWire {
+  id: string;
+  /** `ToolKind` number. */
+  kind: number;
+  title: string;
+  item: string | null;
+  canAllowForSession: boolean;
+}
+
+export interface ThreadInfoWire {
+  provider: number;
+  title: string;
+  /** `AgentState` number. */
+  state: number;
+  agentSession: string | null;
+  model: string | null;
+  pending: ApprovalWire[];
+  /** Field #6: the terminal session the conversation was handed to; prompts are refused meanwhile. */
+  terminal: string | null;
+  /** Field #7: what the thread works on. */
+  link: ThreadLinkWire | null;
+}
+
+export interface ThreadOpenedWire {
+  channel: number;
+  info: ThreadInfoWire;
+  records: ThreadRecordWire[];
+  moreBefore: boolean;
+  restart: U64 | null;
+}
+
+export type AgentReply =
+  | { type: "agents"; agents: AgentOption[] }
+  | { type: "started"; session: SessionInfo }
+  | { type: "opened"; opened: ThreadOpenedWire }
+  | { type: "page"; records: ThreadRecordWire[]; moreBefore: boolean }
+  | { type: "accepted" }
+  /** A piece of an image: `bytes` from `offset` of `total`. */
+  | { type: "blob"; offset: number; total: number; bytes: Uint8Array }
+  /** A reply variant from a newer build. */
+  | { type: "unknown"; index: number };
+
+function optionalText(v: Cbor | undefined, what: string): string | null {
+  const o = optional(v);
+  return o === null ? null : str(o, what);
+}
+
+export function parseApproval(v: Cbor): ApprovalWire {
+  const f = arr(v, "approval");
+  return {
+    id: str(f[0] as Cbor, "approval id"),
+    kind: openNumber(f[1], "tool kind"),
+    title: str(f[2] as Cbor, "approval title"),
+    item: optionalText(f[3], "approval item"),
+    canAllowForSession: flag(f[4], "can_allow_for_session"),
+  };
+}
+
+export function parseThreadRecords(v: Cbor): ThreadRecordWire[] {
+  return arr(v, "thread records").map((r) => {
+    const f = arr(r, "thread record");
+    return {
+      seq: u64(f[0] as Cbor, "record seq"),
+      time: u64(f[1] as Cbor, "record time"),
+      event: f[2] as Cbor,
+    };
+  });
+}
+
+function parseThreadInfo(v: Cbor): ThreadInfoWire {
+  const f = arr(v, "thread info");
+  return {
+    provider: openNumber(f[0], "provider"),
+    title: str(f[1] as Cbor, "thread title"),
+    state: openNumber(f[2], "agent state"),
+    agentSession: optionalText(f[3], "agent session"),
+    model: optionalText(f[4], "model"),
+    pending: (f[5] === undefined ? [] : arr(f[5], "pending approvals")).map(parseApproval),
+    terminal: optionalSession(f[6]),
+    link: parseLink(f[7]),
+  };
+}
+
+function optionalSession(v: Cbor | undefined): string | null {
+  const o = optional(v);
+  return o === null ? null : sessionIdText(o);
+}
+
+/** An `Option<ThreadLink>`: `[label, title, url]` or null/absent. */
+export function parseLink(v: Cbor | undefined): ThreadLinkWire | null {
+  const o = optional(v);
+  if (o === null) return null;
+  const f = arr(o, "thread link");
+  return {
+    label: str(f[0] as Cbor, "link label"),
+    title: str(f[1] as Cbor, "link title"),
+    url: str(f[2] as Cbor, "link url"),
+  };
+}
+
+function parseAgentReply(v: Cbor): AgentReply {
+  const { index, fields: f } = variant(v, "agent reply");
+  switch (index) {
+    case 0:
+      return {
+        type: "agents",
+        agents: arr(f[0] as Cbor, "agents").map((a) => {
+          const o = arr(a, "agent option");
+          return {
+            provider: openNumber(o[0], "provider"),
+            available: flag(o[1], "agent available"),
+            reason: optionalText(o[2], "agent reason"),
+          };
+        }),
+      };
+    case 1:
+      return { type: "started", session: sessionInfo(f[0] as Cbor) };
+    case 2: {
+      const o = arr(f[0] as Cbor, "thread opened");
+      const restart = optional(o[4]);
+      return {
+        type: "opened",
+        opened: {
+          channel: num(o[0] as Cbor, "thread channel"),
+          info: parseThreadInfo(o[1] as Cbor),
+          records: parseThreadRecords(o[2] as Cbor),
+          moreBefore: flag(o[3], "more_before"),
+          restart: restart === null ? null : u64(restart, "restart"),
+        },
+      };
+    }
+    case 3: {
+      const p = arr(f[0] as Cbor, "thread page");
+      return {
+        type: "page",
+        records: parseThreadRecords(p[0] as Cbor),
+        moreBefore: flag(p[1], "more_before"),
+      };
+    }
+    case 4:
+      return { type: "accepted" };
+    case 5: {
+      const c = arr(f[0] as Cbor, "blob chunk");
+      return {
+        type: "blob",
+        offset: Number(u64(c[0] as Cbor, "blob offset")),
+        total: Number(u64(c[1] as Cbor, "blob total")),
+        bytes: bin(c[2] as Cbor, "blob bytes"),
+      };
+    }
+    default:
+      return { type: "unknown", index };
+  }
+}
+
+function parseProjectSessions(v: Cbor): ProjectSessionsPage {
+  const p = arr(v, "project sessions");
+  const next = optional(p[2]);
+  return {
+    revision: u64(p[0] as Cbor, "sessions revision"),
+    sessions: arr(p[1] as Cbor, "sessions").map((s): ProjectSession => {
+      const f = arr(s, "project session");
+      const thread = optional(f[4]);
+      const t = thread === null ? null : arr(thread, "thread summary");
+      return {
+        info: sessionInfo(f[0] as Cbor),
+        status: openNumber(f[1], "session status"),
+        attached: f[3] === true,
+        thread:
+          t === null
+            ? null
+            : { provider: openNumber(t[0], "provider"), title: str(t[1] as Cbor, "thread title") },
+      };
+    }),
+    next: next === null ? null : sessionIdText(next),
+  };
+}
+
 export type Reply =
   | { type: "sessions"; sessions: SessionInfo[] }
+  | { type: "projectSessions"; page: ProjectSessionsPage }
+  | { type: "agent"; reply: AgentReply }
   | { type: "catalog"; page: CatalogPage }
   | { type: "created"; session: SessionInfo }
   | { type: "attached"; attached: Attached }
@@ -912,6 +1275,10 @@ export function parseReply(body: Cbor): Reply {
         },
       };
     }
+    case Rep.ProjectSessions:
+      return { type: "projectSessions", page: parseProjectSessions(fields[0] as Cbor) };
+    case Rep.Agent:
+      return { type: "agent", reply: parseAgentReply(fields[0] as Cbor) };
     case Rep.SessionCreated:
       return { type: "created", session: sessionInfo(fields[0] as Cbor) };
     case Rep.Attached: {

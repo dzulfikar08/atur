@@ -5,6 +5,7 @@ import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import type { Env } from "../lib/env";
 import { issueWsTicket, WS_TICKET_SCOPES, type WsTicketScope } from "../lib/wsTicket";
+import { requireSignedIn } from "../lib/signedIn";
 
 // Mint a one-time WebSocket ticket (see lib/wsTicket.ts). Mounted behind the
 // global /api/* session gate, so the caller already proved a session/API key.
@@ -20,6 +21,8 @@ wsTicketRoutes.post("/", async (c) => {
   // Refuse to mint what the upgrade would refuse to honour: the screen is the
   // whole desktop, so only a platform superuser gets a ticket for it.
   if (scope === "screen") {
+    // The ticket opens a remote control of the desktop.
+    requireSignedIn(c, "control the screen");
     const user = await db
       .select({ isSuperuser: schema.users.isSuperuser })
       .from(schema.users)

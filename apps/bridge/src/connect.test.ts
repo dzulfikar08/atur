@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
-import { RelayConnector, relayWsUrl } from "./connect";
+import { RelayConnector, relayWsUrl, skippableFrame } from "./connect";
 
 const TOKEN = "atb_testtoken";
 const LOCAL_TOKEN = "local-secret";
@@ -197,6 +197,16 @@ describe("relayWsUrl", () => {
   test("maps http(s) to ws(s) and appends the connect path", () => {
     expect(relayWsUrl("https://app.diatur.com")).toBe("wss://app.diatur.com/api/bridge/connect");
     expect(relayWsUrl("http://127.0.0.1:8787/")).toBe("ws://127.0.0.1:8787/api/bridge/connect");
+  });
+});
+
+describe("skippableFrame", () => {
+  test("only full-state frames are dropped under backpressure; thread records never", () => {
+    expect(skippableFrame("/attach", '{"type":"snapshot"}')).toBe(true);
+    expect(skippableFrame("/observe", '{"type":"blocks"}')).toBe(true);
+    expect(skippableFrame("/observe", '{"type":"append"}')).toBe(false);
+    expect(skippableFrame("/thread", '{"type":"records","records":[]}')).toBe(false);
+    expect(skippableFrame("/thread", '{"type":"opened"}')).toBe(false);
   });
 });
 

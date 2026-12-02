@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import type { Env } from "../lib/env";
 import { wsTicketAuth } from "../lib/wsTicket";
+import { requireSignedIn } from "../lib/signedIn";
 import { mintScreenTicket } from "../lib/screenTicket";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
@@ -37,6 +38,7 @@ screenRoutes.use("*", requireSuperuser);
 const MAX_CLIPBOARD_BYTES = 20 * 1024 * 1024;
 
 screenRoutes.post("/clipboard", async (c) => {
+  requireSignedIn(c, "control the screen");
   const base = bridgeBase(c.env);
   if (!base) return c.json({ error: "execution plane unreachable" }, 502);
   if (Number(c.req.header("content-length") ?? 0) > MAX_CLIPBOARD_BYTES) {
@@ -81,6 +83,7 @@ screenRoutes.get("/status", async (c) => {
 // audit row a relayed session gets; the bridge stamps detached_at when the
 // session ends (POST /api/bridge/screen-events). 404 = no direct path, use /ws.
 screenRoutes.post("/direct", async (c) => {
+  requireSignedIn(c, "control the screen");
   const base = bridgeBase(c.env);
   const key = c.env.HERDR_BRIDGE_TOKEN;
   if (!base || !key) return c.json({ error: "direct path not configured" }, 404);
@@ -116,6 +119,8 @@ screenRoutes.post("/direct", async (c) => {
 });
 
 screenRoutes.get("/ws", async (c) => {
+  // A ticket upgrade carries no key; one made with a key's headers is refused.
+  requireSignedIn(c, "control the screen");
   // Without an upgrade request (e.g. a stray curl) workerd would reject the
   // 101 below as a 500 — be explicit.
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {

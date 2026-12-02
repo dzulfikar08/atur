@@ -26,6 +26,8 @@
  *   GET /screen/status    → desktop-sharing availability, running state, viewer count, `direct` URL
  *   GET /screen           → WebSocket upgrade: raw RFB bytes to the loopback wayvnc
  *                           (text frames are the viewer's ping/pong, answered here)
+ *   /threads, /threads/:id/{history,prompt,interrupt,answer,link}, GET /threads/:id/images/:hash → agent threads (threads.ts)
+ *   GET /thread?session=<id>[&after=<seq>] → WebSocket upgrade: one agent thread's records
  *
  * Direct screen path: with BRIDGE_LISTEN (tailnet address) the bridge also serves
  * GET /screen there, and only that, authenticated by a Worker-minted ticket
@@ -55,6 +57,7 @@ import {
 } from "./screen-direct";
 import { ScreenHub, screenConfigFromEnv, type ScreenMeta } from "./screen";
 import { createBackend } from "./select-backend";
+import { ThreadHub, handleThreads, threadSocketData, type ThreadSocketData } from "./threads";
 import { BRIDGE_VERSION } from "./version";
 
 const PORT = Number(process.env.BRIDGE_PORT ?? 7601);
@@ -79,6 +82,7 @@ console.log(`terminal backend: ${backend.kind}`);
 
 const hub = new PaneHub(backend);
 const observeHub = new ObserveHub(backend);
+const threadHub = new ThreadHub(backend);
 const aturForEvents = agentEventsConfigFromEnv(process.env);
 const directListeners = parseListen(process.env.BRIDGE_LISTEN, PORT + 1, tailscaleIPv4);
 if (directListeners.length > 0 && !process.env.BRIDGE_TOKEN) {
@@ -112,10 +116,14 @@ function directFetch(req: Request, server: Server<Meta>): Response | undefined {
 }
 const pasteDir = pasteDirFromEnv(process.env);
 
-type Meta = BridgeMeta | ScreenMeta;
+type Meta = BridgeMeta | ScreenMeta | ThreadSocketData;
 
 function isScreen(ws: ServerWebSocket<Meta>): ws is ServerWebSocket<ScreenMeta> {
   return "screen" in ws.data;
+}
+
+function isThread(ws: ServerWebSocket<Meta>): ws is ServerWebSocket<ThreadSocketData> {
+  return "thread" in ws.data;
 }
 
 hub.start();
@@ -243,6 +251,16 @@ function serve(opts: {
         }
         return undefined as unknown as Response; // upgraded — Bun ignores this
       }
+      if (url.pathname === "/thread") {
+        const data = threadSocketData(url);
+        if (typeof data === "string") return Response.json({ error: data }, { status: 400 });
+        if (!server.upgrade(req, { data })) {
+          return Response.json({ error: "websocket upgrade failed" }, { status: 426 });
+        }
+        return undefined as unknown as Response; // upgraded — Bun ignores this
+      }
+      const threads = await handleThreads(req, url, backend);
+      if (threads) return threads;
       const managed = await handleManage(req, url, backend);
       if (managed) return managed;
       return Response.json({ error: "not found" }, { status: 404 });
@@ -251,6 +269,10 @@ function serve(opts: {
       open(ws): void {
         if (isScreen(ws)) {
           void screenHub.open(ws);
+          return;
+        }
+        if (isThread(ws)) {
+          void threadHub.open(ws);
           return;
         }
         const paneWs = ws as ServerWebSocket<BridgeMeta>;
@@ -291,6 +313,10 @@ function serve(opts: {
           screenHub.message(ws, _message);
           return;
         }
+        if (isThread(ws)) {
+          threadHub.message(ws, _message);
+          return;
+        }
         const paneWs = ws as ServerWebSocket<BridgeMeta>;
         // Read-only by protocol: there is no input path from /observe to the
         // pane. The only client frames honoured are the transcript opt-in and
@@ -309,10 +335,15 @@ function serve(opts: {
       },
       drain(ws): void {
         if (isScreen(ws)) screenHub.drain(ws);
+        else if (isThread(ws)) threadHub.drain(ws);
       },
       close(ws, code, reason): void {
         if (isScreen(ws)) {
           screenHub.close(ws, code, reason);
+          return;
+        }
+        if (isThread(ws)) {
+          threadHub.close(ws);
           return;
         }
         const paneWs = ws as ServerWebSocket<BridgeMeta>;

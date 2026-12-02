@@ -170,6 +170,13 @@ export default function Profile() {
           chevron
           onPress={() => router.push("/direct")}
         />
+        <ListRow
+          icon="flash-outline"
+          title="Automations"
+          subtitle="Agents that run on a schedule, a webhook or an issue"
+          chevron
+          onPress={() => router.push("/automations")}
+        />
       </ListGroup>
 
       <SectionTitle title="Appearance" />

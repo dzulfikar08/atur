@@ -242,3 +242,165 @@ describe("AgentEventWatcher delivery", () => {
     expect(sent[0]).toMatchObject({ pane_id: "p1", status: "done", agent: "claude", cwd: "/repo" });
   });
 });
+
+describe("thread events", () => {
+  const info = (pending: { id: string; title: string }[]) => ({
+    agent: "codex" as const,
+    title: "Fix the build",
+    state: "blocked" as const,
+    model: null,
+    agentSession: null,
+    pending: pending.map((p) => ({ ...p, tool: "command" as const, canAllowForSession: true })),
+    terminal: null,
+    link: null,
+  });
+
+  test("a blocked thread names its first pending approval; done carries none", async () => {
+    const { threadEvent } = await import("./agent-events");
+    const threads = {
+      threadInfo: async () =>
+        info([
+          { id: "ap-1", title: "cargo test" },
+          { id: "ap-2", title: "rm x" },
+        ]),
+    } as unknown as import("./backend").ThreadBackend;
+    const t = { pane_id: "20", agent: "thread", cwd: null, title: null, session_path: null };
+    expect(await threadEvent(threads, { ...t, status: "blocked" })).toEqual({
+      type: "thread",
+      thread_id: "20",
+      status: "blocked",
+      agent: "codex",
+      title: "Fix the build",
+      approval_id: "ap-1",
+      approval_title: "cargo test",
+    });
+    // No history here: the done event still goes out, without the turn's seq.
+    expect(await threadEvent(threads, { ...t, status: "done" })).toMatchObject({
+      status: "done",
+      approval_id: null,
+      approval_title: null,
+      turn_seq: null,
+    });
+    const answered = {
+      threadInfo: async () => info([]),
+    } as unknown as import("./backend").ThreadBackend;
+    expect(await threadEvent(answered, { ...t, status: "blocked" })).toBeNull();
+  });
+
+  test("done names the finished turn's last record, not a newer prompt's", async () => {
+    const { threadEvent } = await import("./agent-events");
+    const asked: unknown[][] = [];
+    const threads = {
+      threadInfo: async () => info([]),
+      threadHistory: async (...args: unknown[]) => {
+        asked.push(args);
+        return {
+          records: [
+            { seq: 7, time: 0, event: { kind: "text", item: "m", text: "done" } },
+            { seq: 9, time: 0, event: { kind: "turnFinished", outcome: "completed" } },
+            { seq: 10, time: 0, event: { kind: "prompt", text: "next" } },
+            { seq: 11, time: 0, event: { kind: "turnStarted" } },
+          ],
+          moreBefore: true,
+        };
+      },
+    } as unknown as import("./backend").ThreadBackend;
+    const t = { pane_id: "20", agent: "thread", cwd: null, title: null, session_path: null };
+    expect(await threadEvent(threads, { ...t, status: "done" })).toMatchObject({ turn_seq: 9 });
+    expect(asked).toEqual([["20", Number.MAX_SAFE_INTEGER, 64]]);
+    // Blocked events don't read history.
+    await threadEvent(
+      { ...threads, threadInfo: async () => info([{ id: "a", title: "x" }]) },
+      { ...t, status: "blocked" },
+    );
+    expect(asked).toHaveLength(1);
+  });
+
+  test("the watcher sends thread transitions over the relay, apart from panes", async () => {
+    const { AgentEventWatcher } = await import("./agent-events");
+    const sent: unknown[] = [];
+    let state: "working" | "blocked" = "working";
+    const backend = {
+      pollPanes: async () => [],
+      threads: {
+        pollThreads: async () => ({ revision: "1", threads: [{ id: "20", state }] }),
+        threadInfo: async () => info([{ id: "ap-1", title: "cargo test" }]),
+      },
+    } as unknown as import("./backend").PaneBackend;
+    const watcher = new AgentEventWatcher(null, backend, {
+      pollMs: 10,
+      settleMs: 0,
+      relay: { sendEvent: (e) => (sent.push(e), true) },
+    });
+    try {
+      watcher.start();
+      await Bun.sleep(60);
+      state = "blocked";
+      const end = Date.now() + 2_000;
+      while (sent.length === 0 && Date.now() < end) await Bun.sleep(10);
+    } finally {
+      watcher.stop();
+    }
+    expect(sent).toEqual([
+      {
+        type: "thread",
+        thread_id: "20",
+        status: "blocked",
+        agent: "codex",
+        title: "Fix the build",
+        approval_id: "ap-1",
+        approval_title: "cargo test",
+      },
+    ]);
+  });
+
+  test("a thread that stays blocked pushes each new approval once, looking only after a change", async () => {
+    const { AgentEventWatcher } = await import("./agent-events");
+    const sent: { approval_id: string | null }[] = [];
+    let state: "working" | "blocked" = "working";
+    let revision = "1";
+    let pending = [{ id: "ap-1", title: "cargo test" }];
+    let infos = 0;
+    const backend = {
+      pollPanes: async () => [],
+      threads: {
+        pollThreads: async () => ({ revision, threads: [{ id: "20", state }] }),
+        threadInfo: async () => {
+          infos++;
+          return info(pending);
+        },
+      },
+    } as unknown as import("./backend").PaneBackend;
+    const watcher = new AgentEventWatcher(null, backend, {
+      pollMs: 10,
+      settleMs: 0,
+      relay: { sendEvent: (e) => (sent.push(e as { approval_id: string | null }), true) },
+    });
+    const until = async (f: () => boolean) => {
+      const end = Date.now() + 2_000;
+      while (!f() && Date.now() < end) await Bun.sleep(10);
+    };
+    try {
+      watcher.start();
+      await Bun.sleep(50);
+      state = "blocked";
+      revision = "2";
+      await until(() => sent.length >= 1);
+      // Unchanged revision: no channel is opened, nothing is pushed again.
+      await Bun.sleep(80);
+      const looked = infos;
+      await Bun.sleep(80);
+      expect(infos).toBe(looked);
+      // ap-1 answered, ap-2 already waiting: still blocked, the revision moved.
+      pending = [{ id: "ap-2", title: "rm x" }];
+      revision = "3";
+      await until(() => sent.length >= 2);
+      // Another change with the same approval pushes nothing new.
+      revision = "4";
+      await Bun.sleep(80);
+    } finally {
+      watcher.stop();
+    }
+    expect(sent.map((e) => e.approval_id)).toEqual(["ap-1", "ap-2"]);
+  });
+});

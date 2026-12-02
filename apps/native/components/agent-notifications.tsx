@@ -4,14 +4,22 @@ import { usePathname, useRouter } from "expo-router";
 import { useEffect, useRef } from "react";
 import { Platform } from "react-native";
 
-import { isViewingPane, parseAgentNotification } from "@/lib/agent-notification";
-import { syncAgentAlerts } from "@/lib/push";
+import {
+  isViewingPane,
+  isViewingThread,
+  parseAgentNotification,
+  parseThreadNotification,
+} from "@/lib/agent-notification";
+import { createResponseHandler } from "@/lib/notification-response";
+import { AGENT_CHANNEL_ID, registerThreadApprovalCategory, syncAgentAlerts } from "@/lib/push";
+import { threadApi } from "@/lib/thread-api";
 
 /**
  * Headless: wires agent push alerts into the app while signed in. Foreground
- * presentation (suppressed when that pane is already on screen), tap and
- * cold-start routing to the pane, pane-list refresh on arrival, and the
- * start-up token re-registration.
+ * presentation (suppressed when that pane or thread is already on screen), tap
+ * and cold-start routing to the pane or thread, the Allow / Deny buttons of a
+ * blocked thread's push, list refresh on arrival, and the start-up token
+ * re-registration.
  */
 export function AgentNotifications() {
   const router = useRouter();
@@ -25,15 +33,22 @@ export function AgentNotifications() {
 
   useEffect(() => {
     void syncAgentAlerts();
+    void registerThreadApprovalCategory().catch(() => {});
   }, []);
 
   useEffect(() => {
     if (Platform.OS === "web") return;
 
+    const onScreen = (data: unknown): boolean => {
+      const agent = parseAgentNotification(data);
+      if (agent) return isViewingPane(pathnameRef.current, agent.paneId);
+      const thread = parseThreadNotification(data);
+      return thread ? isViewingThread(pathnameRef.current, thread.threadId) : false;
+    };
+
     Notifications.setNotificationHandler({
       handleNotification: async (notification) => {
-        const agent = parseAgentNotification(notification.request.content.data);
-        const visible = !(agent && isViewingPane(pathnameRef.current, agent.paneId));
+        const visible = !onScreen(notification.request.content.data);
         return {
           shouldShowBanner: visible,
           shouldShowList: visible,
@@ -43,30 +58,51 @@ export function AgentNotifications() {
       },
     });
 
-    // A notification can surface through both the cold-start lookup and the listener.
-    const handled = new Set<string>();
-    const open = (response: Notifications.NotificationResponse) => {
-      const { identifier, content } = response.notification.request;
-      if (handled.has(identifier)) return;
-      handled.add(identifier);
-      const agent = parseAgentNotification(content.data);
-      if (!agent) return;
-      void queryClient.invalidateQueries({ queryKey: ["panes"] });
-      if (isViewingPane(pathnameRef.current, agent.paneId)) return;
-      router.push({ pathname: "/pane/[paneId]", params: { paneId: agent.paneId } });
-    };
+    const open = createResponseHandler({
+      pathname: () => pathnameRef.current,
+      answer: (threadId, approvalId, decision) => threadApi.answer(threadId, approvalId, decision),
+      dismiss: (id) => void Notifications.dismissNotificationAsync(id).catch(() => {}),
+      // Say so where the button was pressed; a tap on it opens the thread.
+      reportFailure: (thread, message) =>
+        void Notifications.scheduleNotificationAsync({
+          content: {
+            title: "Couldn't send your answer",
+            body: message,
+            data: {
+              type: "thread",
+              thread_id: thread.threadId,
+              status: "blocked",
+              approval_id: thread.approvalId,
+            },
+          },
+          trigger: Platform.OS === "android" ? { channelId: AGENT_CHANNEL_ID } : null,
+        }).catch(() => {}),
+      openThread: (threadId, approval) =>
+        router.push({
+          pathname: "/thread/[threadId]",
+          params: approval ? { threadId, approval } : { threadId },
+        }),
+      openPane: (paneId) => router.push({ pathname: "/pane/[paneId]", params: { paneId } }),
+      refresh: (list) => void queryClient.invalidateQueries({ queryKey: [list] }),
+    });
 
     // Deferred a tick so the navigator has mounted before a cold-start push.
     const coldStart = setTimeout(() => {
       const initial = Notifications.getLastNotificationResponse();
       if (!initial) return;
-      open(initial);
+      void open(initial);
       Notifications.clearLastNotificationResponse();
     }, 0);
-    const tapped = Notifications.addNotificationResponseReceivedListener(open);
+    const tapped = Notifications.addNotificationResponseReceivedListener((response) => {
+      void open(response);
+    });
     const received = Notifications.addNotificationReceivedListener((notification) => {
-      if (parseAgentNotification(notification.request.content.data)) {
+      const data = notification.request.content.data;
+      if (parseAgentNotification(data)) {
         void queryClient.invalidateQueries({ queryKey: ["panes"] });
+      }
+      if (parseThreadNotification(data)) {
+        void queryClient.invalidateQueries({ queryKey: ["threads"] });
       }
     });
 

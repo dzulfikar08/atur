@@ -25,35 +25,65 @@ import { basename, join } from "node:path";
 import {
   InputError,
   PaneGoneError,
+  ThreadsUnsupportedError,
   type AgentStatus,
   type CreatedWorkspace,
   type PaneBackend,
   type PaneSummary,
   type ScreenRead,
   type SplitDirection,
+  type StartThreadOptions,
+  type ThreadBackend,
+  type ThreadStreamHandlers,
+  type ThreadSubscription,
 } from "./backend";
 import { MuxyConnection, MuxyServerError, MuxyUnsupportedError } from "./muxy-client";
 import { muxyKeyEvent, pasteChunks } from "./muxy-render";
 import { MuxyTerminal, type PageSource } from "./muxy-terminal";
 import {
+  ACCESS_NUMBERS,
+  DECISION_NUMBERS,
+  IMAGE_HASH,
+  PROVIDER_BY_AGENT,
+  agentName,
+  infoJson,
+  recordJson,
+  threadState,
+  titleOf,
+  type AgentOptionJson,
+  type DecisionName,
+  type ThreadInfoJson,
+  type ThreadLinkJson,
+  type ThreadListJson,
+  type ThreadPageJson,
+  type ThreadState,
+  type ThreadSummaryJson,
+} from "./thread-json";
+import {
   CONTROL,
   ErrorCode,
+  FEATURE_AGENT_THREADS,
   Kind,
   MAX_INPUT,
+  MAX_THREAD_RECORDS,
   Topic,
   frameAck,
   keyFrame,
   parseScreenFrame,
   parseSessionMetadata,
   parseTerminalEvent,
+  parseThreadRecords,
   pasteFrame,
   randomUuid,
   requests,
   sessionIdText,
+  str,
   type AgentActivity,
+  type AgentReply,
   type Cbor,
   type Message,
   type ProjectInfo,
+  type ProjectSession,
   type SessionInfo,
   type SessionMeta,
   type U64,
@@ -222,6 +252,27 @@ const STATES: Record<number, AgentStatus> = {
 /** `ActivityKind::Completed`. */
 const COMPLETED_EVENT = 1;
 
+/** `SessionStatus`. */
+const SESSION_STARTING = 0;
+const SESSION_LIVE = 1;
+const SESSION_UNAVAILABLE = 3;
+/** Records a thread stream starts with (the desktop app takes 200; a phone needs fewer). */
+const THREAD_OPEN_RECENT = 100;
+const MAX_PROMPT_BYTES = 1024 * 1024;
+/**
+ * The largest image the bridge sends: the relay carries a reply as one
+ * frame, which must stay well under Cloudflare's 32 MiB message limit.
+ * Screenshots at WebP quality 80 are far smaller.
+ */
+export const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+
+/** A thread channel this connection opened for a subscriber. */
+interface ThreadChannel {
+  channel: number;
+  handlers: ThreadStreamHandlers;
+  closed: boolean;
+}
+
 export interface PaneSources {
   sessions: Iterable<SessionInfo>;
   /** Projects in Muxy's order; sessions are listed project by project. */
@@ -312,8 +363,9 @@ export interface MuxyOptions {
 
 type RefreshName = "sessions" | "catalog" | "activity";
 
-export class MuxyBackend implements PaneBackend {
+export class MuxyBackend implements PaneBackend, ThreadBackend {
   readonly kind = "atur-terminal";
+  readonly threads: ThreadBackend = this;
   private readonly bin: string;
   private readonly env: Record<string, string | undefined>;
   private readonly socketEnv: Record<string, string | undefined>;
@@ -346,6 +398,10 @@ export class MuxyBackend implements PaneBackend {
   private readonly terminals = new Map<string, MuxyTerminal>();
   private readonly byChannel = new Map<number, MuxyTerminal>();
   private readonly attaching = new Map<string, Promise<MuxyTerminal>>();
+  private readonly threadChannels = new Map<number, ThreadChannel>();
+  private activityRevision: U64 = 0;
+  /** Approvals answered through this backend (part of the thread poll revision). */
+  private answers = 0;
   private sweeper: ReturnType<typeof setInterval> | null = null;
 
   /** One holder set per session: a phone viewer sizes the PTY of the session it watches. */
@@ -443,6 +499,14 @@ export class MuxyBackend implements PaneBackend {
     this.metaWaiter?.done();
     this.terminals.clear();
     this.byChannel.clear();
+    const threads = [...this.threadChannels.values()];
+    this.threadChannels.clear();
+    // Not an end of the thread: subscribers reconnect and resume with `after`.
+    for (const thread of threads) {
+      if (thread.closed) continue;
+      thread.closed = true;
+      safely(() => thread.handlers.onLost("Atur Terminal connection lost"));
+    }
     clearInterval(this.sweeper ?? undefined);
     this.sweeper = null;
     for (const refresh of Object.values(this.refresh)) refresh.dirty = false;
@@ -473,6 +537,11 @@ export class MuxyBackend implements PaneBackend {
       } else if (message.kind === Kind.SessionEnded) {
         this.dropSession(sessionIdText(fields[0] as Cbor));
       }
+      return;
+    }
+    const thread = this.threadChannels.get(message.channel);
+    if (thread) {
+      this.onThreadMessage(thread, message.kind, fields);
       return;
     }
     const terminal = this.byChannel.get(message.channel);
@@ -583,6 +652,7 @@ export class MuxyBackend implements PaneBackend {
     const reply = await conn.request(requests.readActivity);
     if (reply.type !== "activity") throw new Error("unexpected reply to ReadActivity");
     this.agents = new Map(reply.activity.agents.map((a) => [a.session, a]));
+    this.activityRevision = reply.activity.revision;
     this.completions.clear();
     for (const e of reply.activity.events) {
       if (e.kind !== COMPLETED_EVENT || e.read) continue;
@@ -988,6 +1058,388 @@ export class MuxyBackend implements PaneBackend {
     this.dropSession(id);
   }
 
+  // ── Agent threads ───────────────────────────────────────────────────────
+
+  /** The connection, when its server offers agent threads (`Feature::AGENT_THREADS`). */
+  private async threadConnection(): Promise<MuxyConnection> {
+    const conn = await this.connection();
+    if (!conn) throw new ThreadsUnsupportedError("atur-term server is not running");
+    if (!conn.server.features.includes(FEATURE_AGENT_THREADS)) {
+      throw new ThreadsUnsupportedError(
+        `Atur Terminal ${conn.server.version} offers no agent threads: update it, or install an agent CLI (claude, codex)`,
+      );
+    }
+    return conn;
+  }
+
+  /** Server refusals as the bridge's error kinds (404 unknown thread, 400 bad input). */
+  private threadError(e: unknown, id?: string): unknown {
+    if (!(e instanceof MuxyServerError)) return e;
+    if (e.code === ErrorCode.UnknownSession || e.code === ErrorCode.UnknownChannel) {
+      return new PaneGoneError(e.message || `thread ${id ?? ""} does not exist`.trim());
+    }
+    if (
+      e.code === ErrorCode.BadRequest ||
+      e.code === ErrorCode.BadPath ||
+      e.code === ErrorCode.Unsupported ||
+      e.code === ErrorCode.UnknownProject
+    ) {
+      return new InputError(e.message || "Atur Terminal refused the request");
+    }
+    return e;
+  }
+
+  private async agentRequest(
+    build: (rid: number) => Uint8Array,
+    id?: string,
+    sync?: (reply: AgentReply) => void,
+  ): Promise<AgentReply> {
+    const conn = await this.threadConnection();
+    try {
+      const reply = await conn.request(
+        build,
+        sync &&
+          ((r) => {
+            if (r.type === "agent") sync(r.reply);
+          }),
+      );
+      if (reply.type !== "agent") throw new Error("unexpected reply to an agent request");
+      return reply.reply;
+    } catch (e) {
+      throw this.threadError(e, id);
+    }
+  }
+
+  private static threadId(id: string): string {
+    if (!SESSION_ID.test(id)) throw new PaneGoneError(`invalid thread id: ${id}`);
+    return id;
+  }
+
+  /** Every session of one project, paged and pinned to one revision. */
+  private async projectSessions(conn: MuxyConnection, project: string): Promise<ProjectSession[]> {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const sessions: ProjectSession[] = [];
+      let after: string | null = null;
+      let revision: U64 | null = null;
+      try {
+        do {
+          const cursor: string | null = after;
+          const pinned: U64 | null = revision;
+          const reply = await conn.request((id) =>
+            requests.listProjectSessions(id, project, cursor, pinned),
+          );
+          if (reply.type !== "projectSessions") {
+            throw new Error("unexpected reply to ListProjectSessions");
+          }
+          sessions.push(...reply.page.sessions);
+          after = reply.page.next;
+          revision = reply.page.revision;
+        } while (after !== null);
+      } catch (e) {
+        if (e instanceof MuxyServerError && e.code === ErrorCode.CatalogChanged) continue;
+        // A project removed meanwhile has no threads.
+        if (e instanceof MuxyServerError && e.code === ErrorCode.UnknownProject) return [];
+        throw e;
+      }
+      return sessions;
+    }
+    throw new Error("the Atur Terminal session list kept changing");
+  }
+
+  private summary(session: ProjectSession): ThreadSummaryJson | null {
+    if (!session.thread || session.status === SESSION_UNAVAILABLE) return null;
+    const id = session.info.id;
+    return {
+      id,
+      project: session.info.project,
+      projectName: this.projects.find((p) => p.id === session.info.project)?.name ?? "",
+      directory: session.info.directory,
+      agent: agentName(session.thread.provider),
+      title: session.thread.title,
+      state: threadState(this.agents.get(id)?.state),
+      live: session.status === SESSION_LIVE || session.status === SESSION_STARTING,
+    };
+  }
+
+  async listThreads(): Promise<ThreadListJson> {
+    const conn = await this.connection();
+    if (!conn?.server.features.includes(FEATURE_AGENT_THREADS)) {
+      return { supported: false, threads: [], projects: [], agents: [] };
+    }
+    const [agents, lists] = await Promise.all([
+      this.agentRequest((rid) => requests.agentListAgents(rid)),
+      Promise.all(this.projects.map((p) => this.projectSessions(conn, p.id))),
+    ]);
+    const options: AgentOptionJson[] =
+      agents.type === "agents"
+        ? agents.agents
+            .map((a) => ({
+              agent: agentName(a.provider),
+              available: a.available,
+              reason: a.reason,
+            }))
+            .filter((a) => a.agent !== "other")
+        : [];
+    // Project by project in catalog order. Session ids are random, so they say nothing of age.
+    const threads = lists
+      .flat()
+      .map((s) => this.summary(s))
+      .filter((t): t is ThreadSummaryJson => t !== null);
+    return {
+      supported: true,
+      threads,
+      projects: this.projects.map((p) => ({
+        id: p.id,
+        name: p.name,
+        directory: p.directory,
+        home: p.home === true,
+      })),
+      agents: options,
+    };
+  }
+
+  async startThread(opts: StartThreadOptions): Promise<ThreadSummaryJson> {
+    const provider = PROVIDER_BY_AGENT[opts.agent];
+    if (provider === undefined) throw new InputError(`unknown agent: ${String(opts.agent)}`);
+    const access = ACCESS_NUMBERS[opts.access];
+    if (access === undefined) throw new InputError(`unknown access: ${String(opts.access)}`);
+    if (typeof opts.prompt !== "string" || opts.prompt.trim() === "") {
+      throw new InputError("prompt is required");
+    }
+    if (new TextEncoder().encode(opts.prompt).length > MAX_PROMPT_BYTES) {
+      throw new InputError("prompt is too long");
+    }
+    await this.threadConnection();
+    if (this.projects.length === 0) await this.refreshCatalog();
+    const project =
+      opts.project === undefined
+        ? this.projects.find((p) => p.home)
+        : this.projects.find((p) => p.id === opts.project);
+    if (!project) {
+      throw new InputError(
+        opts.project === undefined ? "Atur Terminal has no Home project" : "unknown project",
+      );
+    }
+    const reply = await this.agentRequest((rid) =>
+      requests.agentStart(rid, {
+        project: project.id,
+        operation: randomUuid(),
+        directory: project.directory,
+        provider,
+        model: opts.model ?? null,
+        access,
+        resume: null,
+        prompt: opts.prompt,
+        link: opts.link ?? null,
+      }),
+    );
+    if (reply.type !== "started") throw new Error("unexpected reply to Agent Start");
+    return {
+      id: reply.session.id,
+      project: project.id,
+      projectName: project.name,
+      directory: reply.session.directory,
+      agent: opts.agent,
+      title: titleOf(opts.prompt),
+      state: "working",
+      live: true,
+    };
+  }
+
+  async threadHistory(id: string, before: number, max: number): Promise<ThreadPageJson> {
+    const session = MuxyBackend.threadId(id);
+    if (!Number.isSafeInteger(before) || before < 0) throw new InputError("invalid before");
+    if (!Number.isInteger(max) || max < 1 || max > MAX_THREAD_RECORDS) {
+      throw new InputError(`max must be 1 to ${MAX_THREAD_RECORDS}`);
+    }
+    const reply = await this.agentRequest(
+      (rid) => requests.agentHistory(rid, session, before, max),
+      session,
+    );
+    if (reply.type !== "page") throw new Error("unexpected reply to Agent History");
+    return { records: reply.records.map(recordJson), moreBefore: reply.moreBefore };
+  }
+
+  private async accepted(build: (rid: number) => Uint8Array, id: string): Promise<void> {
+    const reply = await this.agentRequest(build, id);
+    if (reply.type !== "accepted") throw new Error("unexpected reply to an agent request");
+  }
+
+  async promptThread(id: string, text: string): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    if (typeof text !== "string" || text.trim() === "") throw new InputError("text is required");
+    if (new TextEncoder().encode(text).length > MAX_PROMPT_BYTES) {
+      throw new InputError("text is too long");
+    }
+    await this.accepted((rid) => requests.agentPrompt(rid, session, text), session);
+  }
+
+  async interruptThread(id: string): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    await this.accepted((rid) => requests.agentInterrupt(rid, session), session);
+  }
+
+  async answerThread(id: string, approval: string, decision: DecisionName): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    const number = DECISION_NUMBERS[decision];
+    if (number === undefined) throw new InputError(`unknown decision: ${String(decision)}`);
+    if (typeof approval !== "string" || approval === "") {
+      throw new InputError("approval is required");
+    }
+    await this.accepted((rid) => requests.agentAnswer(rid, session, approval, number), session);
+    // A thread with more approvals waiting stays blocked: no activity change tells of the next one.
+    this.answers++;
+  }
+
+  async setThreadLink(id: string, link: ThreadLinkJson | null): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    await this.accepted((rid) => requests.agentSetLink(rid, session, link), session);
+  }
+
+  async threadImage(id: string, hash: string, thumbnail: boolean): Promise<Uint8Array> {
+    const session = MuxyBackend.threadId(id);
+    if (!IMAGE_HASH.test(hash)) throw new InputError("invalid image hash");
+    const pieces: Uint8Array[] = [];
+    let offset = 0;
+    let total: number | null = null;
+    for (;;) {
+      const at = offset;
+      let reply: AgentReply;
+      try {
+        reply = await this.agentRequest(
+          (rid) => requests.agentBlob(rid, session, hash, thumbnail, at),
+          session,
+        );
+      } catch (e) {
+        // Not this thread's, or deleted with the threads that showed it.
+        if (e instanceof MuxyServerError && e.code === ErrorCode.SavedContentUnavailable) {
+          throw new PaneGoneError("image not found");
+        }
+        throw e;
+      }
+      if (reply.type !== "blob") throw new Error("unexpected reply to Agent Blob");
+      if (total === null && reply.total > MAX_IMAGE_BYTES) {
+        throw new InputError("the image is too large to send");
+      }
+      total ??= reply.total;
+      // A piece from elsewhere, a size that changes or can't be an image, or no progress ends it.
+      if (
+        reply.offset !== offset ||
+        reply.total !== total ||
+        total > MAX_IMAGE_BYTES ||
+        (reply.bytes.length === 0 && offset < total)
+      ) {
+        throw new Error("Atur Terminal sent a broken image");
+      }
+      pieces.push(reply.bytes);
+      offset += reply.bytes.length;
+      if (offset >= total) break;
+    }
+    const image = new Uint8Array(offset);
+    let at = 0;
+    for (const piece of pieces) {
+      image.set(piece, at);
+      at += piece.length;
+    }
+    return image;
+  }
+
+  async openThread(
+    id: string,
+    after: number | null,
+    handlers: ThreadStreamHandlers,
+  ): Promise<ThreadSubscription> {
+    const session = MuxyBackend.threadId(id);
+    const conn = await this.threadConnection();
+    let opened: ThreadChannel | null = null;
+    // Registered while the reply is dispatched: the channel's records follow it immediately.
+    await this.agentRequest(
+      (rid) => requests.agentOpen(rid, session, THREAD_OPEN_RECENT, after),
+      session,
+      (reply) => {
+        if (reply.type !== "opened") return;
+        const thread: ThreadChannel = { channel: reply.opened.channel, handlers, closed: false };
+        this.threadChannels.set(thread.channel, thread);
+        opened = thread;
+        const restart = reply.opened.restart;
+        safely(() =>
+          handlers.onOpened({
+            info: infoJson(reply.opened.info),
+            records: reply.opened.records.map(recordJson),
+            moreBefore: reply.opened.moreBefore,
+            restart: restart === null ? null : Number(restart),
+          }),
+        );
+      },
+    );
+    const thread = opened as ThreadChannel | null;
+    if (!thread) throw new Error("unexpected reply to Agent Open");
+    return {
+      close: () => {
+        if (thread.closed) return;
+        thread.closed = true;
+        this.threadChannels.delete(thread.channel);
+        if (conn.isOpen) {
+          conn.request((rid) => requests.detach(rid, thread.channel)).catch(() => undefined);
+        }
+      },
+    };
+  }
+
+  private onThreadMessage(thread: ThreadChannel, kind: number, fields: Cbor[]): void {
+    if (kind === Kind.ThreadRecords) {
+      const records = parseThreadRecords(fields[0] as Cbor);
+      const last = records.at(-1);
+      if (!last) return;
+      // The server keeps sending only while the records it sent are acknowledged:
+      // the subscriber acks once the client can take more (flow control).
+      const conn = this.conn;
+      let acked = false;
+      const ack = () => {
+        if (acked || thread.closed || !conn?.isOpen) return;
+        acked = true;
+        conn.send(frameAck(thread.channel, last.seq));
+      };
+      safely(() => thread.handlers.onRecords(records.map(recordJson), ack));
+    } else if (kind === Kind.ThreadClosed) {
+      this.threadChannels.delete(thread.channel);
+      this.closeThreadChannel(thread, str(fields[0] as Cbor, "thread closed reason"));
+    }
+  }
+
+  private closeThreadChannel(thread: ThreadChannel, reason: string): void {
+    if (thread.closed) return;
+    thread.closed = true;
+    safely(() => thread.handlers.onClosed(reason));
+  }
+
+  async pollThreads(): Promise<{
+    revision: string;
+    threads: { id: string; state: ThreadState }[];
+  }> {
+    const conn = await this.connection();
+    const revision = `${String(this.activityRevision)}:${this.answers}`;
+    if (!conn?.server.features.includes(FEATURE_AGENT_THREADS)) return { revision, threads: [] };
+    // Activity covers terminals and threads; ListSessions only terminals.
+    const threads: { id: string; state: ThreadState }[] = [];
+    for (const [id, agent] of this.agents) {
+      if (!this.sessions.has(id)) threads.push({ id, state: threadState(agent.state) });
+    }
+    return { revision, threads };
+  }
+
+  async threadInfo(id: string): Promise<ThreadInfoJson> {
+    const session = MuxyBackend.threadId(id);
+    const conn = await this.threadConnection();
+    const reply = await this.agentRequest(
+      (rid) => requests.agentOpen(rid, session, 0, null),
+      session,
+    );
+    if (reply.type !== "opened") throw new Error("unexpected reply to Agent Open");
+    conn.request((rid) => requests.detach(rid, reply.opened.channel)).catch(() => undefined);
+    return infoJson(reply.opened.info);
+  }
+
   // ── Phone-sized panes ───────────────────────────────────────────────────
 
   /**
@@ -1107,5 +1559,14 @@ function realpathOrNull(path: string): string | null {
     return realpathSync(path);
   } catch {
     return null;
+  }
+}
+
+/** A subscriber's handler must not break the connection's dispatch loop. */
+function safely(fn: () => void): void {
+  try {
+    fn();
+  } catch (e) {
+    console.error("atur-term: a thread subscriber failed:", e);
   }
 }

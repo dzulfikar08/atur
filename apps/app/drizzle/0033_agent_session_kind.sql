@@ -1,0 +1,1 @@
+ALTER TABLE `agent_sessions` ADD `kind` text DEFAULT 'pane' NOT NULL;

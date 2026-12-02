@@ -25,7 +25,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InputError, PaneGoneError } from "./backend";
+import { ThreadHub, handleThreads, threadSocketData } from "./threads";
 import {
+  MAX_IMAGE_BYTES,
   MuxyBackend,
   findOmpTranscripts,
   muxyBinary,
@@ -391,7 +393,21 @@ class FakeMuxy {
   readonly dir = mkdtempSync(join(tmpdir(), "atur-fake-muxy-"));
   readonly socket = join(this.dir, "server.sock");
   sessions: FakeSession[] = [];
-  projects = [{ id: "a".repeat(32), name: "Atur", directory: "/srv/atur" }];
+  projects: Array<{ id: string; name: string; directory: string; home?: boolean }> = [
+    { id: "a".repeat(32), name: "Atur", directory: "/srv/atur" },
+  ];
+  /** Agent thread sessions, listed by ListProjectSessions only. */
+  threads: Array<{ id: string; project: string; provider: number; title: string; status: number }> =
+    [];
+  /** `[variant, fields]` of every Agent request. */
+  agentRequests: Cbor[][] = [];
+  /** What `Blob` serves for the hash `a…a`. */
+  image = new TextEncoder().encode("RIFF....WEBPVP8 data");
+  detached: number[] = [];
+  acks: Array<[number, number]> = [];
+  /** Records pushed on a thread channel right after its Open reply. */
+  pushAfterOpen: Uint8Array[] = [];
+  private nextChannel = 40;
   agents: Array<{ session: string; provider: number; state: number }> = [];
   /** Unread indicator events; `kind` 1 is a completion. */
   events: Array<{ id: string; session: string; kind: number }> = [];
@@ -459,6 +475,10 @@ class FakeMuxy {
       socket.write(encodeFrame(CONTROL, Kind.HelloReply, w.finish()));
       return;
     }
+    if (m.kind === Kind.FrameAck) {
+      this.acks.push([fields[0] as number, fields[1] as number]);
+      return;
+    }
     if (m.kind !== Kind.Request) return;
     const id = fields[0] as number;
     const variant = (fields[1] as Cbor[])[0] as number;
@@ -478,7 +498,11 @@ class FakeMuxy {
         .bytes(uuidBytes(this.projects[0]?.id ?? "b".repeat(32)));
       w.uint(1).array(this.projects.length);
       for (const p of this.projects) {
-        w.array(9).bytes(uuidBytes(p.id)).bool(false).bytes(enc.encode(p.directory)).str(p.name);
+        w.array(9)
+          .bytes(uuidBytes(p.id))
+          .bool(p.home ?? false)
+          .bytes(enc.encode(p.directory))
+          .str(p.name);
         w.null().null().str("#e5484d").null().null();
       }
       w.null().null();
@@ -505,10 +529,100 @@ class FakeMuxy {
       setTimeout(() => {
         for (const id of sessions) this.pushMetadata(socket, id);
       }, 5);
+    } else if (variant === 4) {
+      const [project] = (fields[1] as Cbor[])[1] as Cbor[];
+      const hexId = Buffer.from(project as Uint8Array).toString("hex");
+      const terminals = this.sessions.filter((s) => s.project === hexId);
+      const threads = this.threads.filter((t) => t.project === hexId);
+      w.variant(3, 1)
+        .array(3)
+        .uint(7)
+        .array(terminals.length + threads.length);
+      for (const s of terminals) {
+        w.array(4).array(3).bytes(uuidBytes(s.project)).uint(BigInt(s.id));
+        w.bytes(enc.encode(s.directory)).uint(1).null().bool(false);
+      }
+      for (const t of threads) {
+        w.array(5).array(3).bytes(uuidBytes(t.project)).uint(BigInt(t.id)).bytes(enc.encode("/w"));
+        w.uint(t.status).null().bool(false).array(2).uint(t.provider).str(t.title);
+      }
+      w.null();
+    } else if (variant === 8) {
+      this.detached.push(((fields[1] as Cbor[])[1] as Cbor[])[0] as number);
+      w.variant(6, 0);
+    } else if (variant === 48) {
+      this.agent(socket, w, ((fields[1] as Cbor[])[1] as Cbor[])[0] as Cbor[]);
+      return;
     } else {
       w.variant(8, 0); // Pong: nothing else is asked of this server
     }
     socket.write(encodeFrame(CONTROL, Kind.Reply, w.finish()));
+  }
+
+  /** `RequestBody::Agent`; session 404 is unknown. */
+  private agent(socket: { write(d: Uint8Array): number }, w: CborWriter, request: Cbor[]): void {
+    const [variant, f] = request as [number, Cbor[]];
+    this.agentRequests.push([variant, f]);
+    const reply = () => socket.write(encodeFrame(CONTROL, Kind.Reply, w.finish()));
+    if (variant !== 0 && variant !== 1 && f[0] === 404) {
+      w.variant(9, 1).array(2).uint(2).str("unknown session 404");
+      reply();
+      return;
+    }
+    if (variant === 10 && f[1] !== "a".repeat(64)) {
+      w.variant(9, 1).array(2).uint(8).str("no such image");
+      reply();
+      return;
+    }
+    w.variant(42, 1);
+    if (variant === 0) {
+      w.variant(0, 1).array(3);
+      w.array(2).uint(0).bool(true);
+      w.array(3).uint(1).bool(false).str("codex is not installed");
+      w.array(2).uint(5).bool(true);
+    } else if (variant === 1) {
+      const start = f[0] as Cbor[];
+      w.variant(1, 1)
+        .array(3)
+        .bytes(start[0] as Uint8Array)
+        .uint(77);
+      w.bytes(start[2] as Uint8Array);
+    } else if (variant === 2) {
+      const channel = this.nextChannel++;
+      w.variant(2, 1)
+        .array(f[2] === undefined ? 4 : 5)
+        .uint(channel);
+      w.array(6).uint(0).str("Fix it").uint(3).str("sess-1").null();
+      w.array(1).array(5).str("ap-1").uint(0).str("rm -rf build").null().bool(true);
+      w.array(1).array(3).uint(1).uint(1000).array(2).uint(0).array(1).str("Fix it");
+      w.bool(true);
+      if (f[2] !== undefined) w.uint(1);
+      reply();
+      if (this.pushAfterOpen.length > 0) {
+        const push = new CborWriter();
+        push.array(1).array(this.pushAfterOpen.length);
+        const records = this.pushAfterOpen;
+        socket.write(encodeFrame(channel, Kind.ThreadRecords, cborOf(push, records)));
+      }
+      return;
+    } else if (variant === 10) {
+      // Blob: `image` in pieces of 4 bytes (other hashes are refused above).
+      const offset = Number(f[3]);
+      const piece = this.image.slice(offset, offset + 4);
+      w.variant(5, 1).array(3).uint(offset).uint(this.image.length).bytes(piece);
+    } else if (variant === 3) {
+      w.variant(3, 1).array(2).array(1).array(3).uint(1).uint(1000);
+      w.array(2).uint(0).array(1).str("Fix it");
+      w.bool(false);
+    } else {
+      w.variant(4, 0);
+    }
+    reply();
+  }
+
+  /** Pushes a ThreadRecords or ThreadClosed message on `channel` to every client. */
+  pushThread(channel: number, kind: number, payload: Uint8Array): void {
+    for (const c of this.clients) c.write(encodeFrame(channel, kind, payload));
   }
 
   private pushMetadata(socket: { write(d: Uint8Array): number }, id: string): void {
@@ -532,6 +646,25 @@ class FakeMuxy {
     w.array(2).uint(BigInt(session)).array(2).uint(0).uint(0);
     for (const c of this.clients) c.write(encodeFrame(CONTROL, Kind.SessionEnded, w.finish()));
   }
+}
+
+/** Appends already-encoded CBOR values to `w` (test records are written by hand). */
+function cborOf(w: CborWriter, values: Uint8Array[]): Uint8Array {
+  return Buffer.concat([w.finish().slice(), ...values]);
+}
+
+/** One encoded ThreadRecord: seq, time, TextDelta(item "m", text). */
+function textRecord(seq: number, text: string): Uint8Array {
+  const w = new CborWriter();
+  w.array(3)
+    .uint(seq)
+    .uint(2000 + seq)
+    .array(2)
+    .uint(3)
+    .array(2)
+    .str("m")
+    .str(text);
+  return w.finish().slice();
 }
 
 async function eventually<T>(
@@ -725,6 +858,399 @@ describe("MuxyBackend pane list over the protocol", () => {
       listener.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+describe("MuxyBackend agent threads over the protocol", () => {
+  const servers: FakeMuxy[] = [];
+  const backends: MuxyBackend[] = [];
+  afterEach(async () => {
+    await Promise.all(backends.splice(0).map((b) => b.stop()));
+    for (const s of servers.splice(0)) s.stop();
+  });
+
+  const HOME = "b".repeat(32);
+  const ATUR = "a".repeat(32);
+
+  function setup(features = [1, 6]): { server: FakeMuxy; backend: MuxyBackend } {
+    const server = new FakeMuxy();
+    server.hello = { ...server.hello, features };
+    server.projects = [
+      { id: ATUR, name: "Atur", directory: "/srv/atur" },
+      { id: HOME, name: "Home", directory: "/home/me", home: true },
+    ];
+    server.sessions = [
+      { id: "11", project: ATUR, directory: "/srv/atur", title: "bash", live: "/srv/atur" },
+    ];
+    server.threads = [
+      { id: "20", project: ATUR, provider: 1, title: "Fix the build", status: 1 },
+      { id: "21", project: HOME, provider: 0, title: "Old one", status: 2 },
+      { id: "22", project: HOME, provider: 0, title: "Failed to start", status: 3 },
+      { id: "23", project: HOME, provider: 9, title: "Newer agent", status: 1 },
+    ];
+    server.agents = [
+      { session: "11", provider: 0, state: 2 },
+      { session: "20", provider: 1, state: 3 },
+    ];
+    server.start();
+    const backend = new MuxyBackend({ env: { ATUR_TERM_DIR: server.dir, HOME: server.dir } });
+    servers.push(server);
+    backends.push(backend);
+    return { server, backend };
+  }
+
+  test("a server without the feature has no threads and is never asked", async () => {
+    const { server, backend } = setup([1]);
+    expect(await backend.listThreads()).toEqual({
+      supported: false,
+      threads: [],
+      projects: [],
+      agents: [],
+    });
+    expect(server.agentRequests).toEqual([]);
+    expect((await backend.pollThreads()).threads).toEqual([]);
+    await expect(backend.openThread("20", null, handlers([]))).rejects.toThrow(/no agent threads/);
+  });
+
+  test("threads come from every project's sessions, in project order, with activity state", async () => {
+    const { backend } = setup();
+    const list = await backend.listThreads();
+    expect(list.supported).toBe(true);
+    expect(list.threads).toEqual([
+      {
+        id: "20",
+        project: ATUR,
+        projectName: "Atur",
+        directory: "/w",
+        agent: "codex",
+        title: "Fix the build",
+        state: "blocked",
+        live: true,
+      },
+      {
+        id: "21",
+        project: HOME,
+        projectName: "Home",
+        directory: "/w",
+        agent: "claude",
+        title: "Old one",
+        state: "idle",
+        live: false,
+      },
+      {
+        id: "23",
+        project: HOME,
+        projectName: "Home",
+        directory: "/w",
+        agent: "other",
+        title: "Newer agent",
+        state: "idle",
+        live: true,
+      },
+    ]);
+    expect(list.projects).toEqual([
+      { id: ATUR, name: "Atur", directory: "/srv/atur", home: false },
+      { id: HOME, name: "Home", directory: "/home/me", home: true },
+    ]);
+    // Droid (5) is no agent the phone can start.
+    expect(list.agents).toEqual([
+      { agent: "claude", available: true, reason: null },
+      { agent: "codex", available: false, reason: "codex is not installed" },
+    ]);
+  });
+
+  test("polling lists activity of sessions that are not terminals", async () => {
+    const { backend } = setup();
+    await backend.listPanes();
+    expect(await backend.pollThreads()).toEqual({
+      revision: "1:0",
+      threads: [{ id: "20", state: "blocked" }],
+    });
+    // An answer may leave the thread blocked on its next approval: the revision moves.
+    await backend.answerThread("20", "ap-1", "allow");
+    expect((await backend.pollThreads()).revision).toBe("1:1");
+  });
+
+  test("start runs in the Home project's folder unless a project is named", async () => {
+    const { server, backend } = setup();
+    const thread = await backend.startThread({
+      agent: "codex",
+      access: "edits",
+      model: "gpt-5.5",
+      prompt: "\n  Fix the build\nthen test",
+    });
+    expect(thread).toEqual({
+      id: "77",
+      project: HOME,
+      projectName: "Home",
+      directory: "/home/me",
+      agent: "codex",
+      title: "Fix the build",
+      state: "working",
+      live: true,
+    });
+    const [variant, start] = server.agentRequests.at(-1) as [number, Cbor[]];
+    expect(variant).toBe(1);
+    const f = start[0] as Cbor[];
+    expect(f.slice(2)).toEqual([
+      new TextEncoder().encode("/home/me"),
+      1,
+      "gpt-5.5",
+      1,
+      null,
+      "\n  Fix the build\nthen test",
+    ]);
+    expect(Buffer.from(f[0] as Uint8Array).toString("hex")).toBe(HOME);
+
+    await backend.startThread({ project: ATUR, agent: "claude", access: "ask", prompt: "x" });
+    const named = (server.agentRequests.at(-1) as [number, Cbor[]])[1][0] as Cbor[];
+    expect(Buffer.from(named[0] as Uint8Array).toString("hex")).toBe(ATUR);
+    expect(named.slice(3)).toEqual([0, null, 0, null, "x"]);
+
+    const link = { label: "ATUR-11", title: "Link", url: "https://app.diatur.com/x" };
+    await backend.startThread({ agent: "claude", access: "ask", prompt: "x", link });
+    const linked = (server.agentRequests.at(-1) as [number, Cbor[]])[1][0] as Cbor[];
+    expect(linked.slice(7)).toEqual(["x", ["ATUR-11", "Link", "https://app.diatur.com/x"]]);
+
+    await expect(
+      backend.startThread({ project: "c".repeat(32), agent: "claude", access: "ask", prompt: "x" }),
+    ).rejects.toThrow(InputError);
+    await expect(
+      backend.startThread({ agent: "claude", access: "ask", prompt: "  " }),
+    ).rejects.toThrow(InputError);
+  });
+
+  test("history, prompt, interrupt and answer; an unknown thread is gone", async () => {
+    const { server, backend } = setup();
+    expect(await backend.threadHistory("20", 5, 50)).toEqual({
+      records: [{ seq: 1, time: 1000, event: { kind: "prompt", text: "Fix it" } }],
+      moreBefore: false,
+    });
+    await backend.promptThread("20", "and the docs");
+    await backend.interruptThread("20");
+    await backend.answerThread("20", "ap-1", "denyStop");
+    const link = { label: "ATUR-11", title: "Link", url: "https://app.diatur.com/x" };
+    await backend.setThreadLink("20", link);
+    await backend.setThreadLink("20", null);
+    expect(server.agentRequests).toEqual([
+      [3, [20, 5, 50]],
+      [4, [20, "and the docs"]],
+      [5, [20]],
+      [6, [20, "ap-1", 3]],
+      [9, [20, ["ATUR-11", "Link", "https://app.diatur.com/x"]]],
+      [9, [20]],
+    ]);
+    await expect(backend.promptThread("404", "x")).rejects.toThrow(PaneGoneError);
+  });
+
+  test("an image is read in pieces; others are refused", async () => {
+    const { server, backend } = setup();
+    const hash = "a".repeat(64);
+    const image = await backend.threadImage("20", hash, true);
+    expect(new TextDecoder().decode(image)).toBe("RIFF....WEBPVP8 data");
+    expect(server.agentRequests.map(([v, f]) => [v, (f as Cbor[])[3]])).toEqual([
+      [10, 0],
+      [10, 4],
+      [10, 8],
+      [10, 12],
+      [10, 16],
+    ]);
+    expect((server.agentRequests[0] as [number, Cbor[]])[1].slice(0, 3)).toEqual([20, hash, true]);
+    await expect(backend.threadImage("20", "../etc", false)).rejects.toThrow(InputError);
+    // Not this thread's image (or deleted): gone, not a server failure.
+    await expect(backend.threadImage("20", "b".repeat(64), false)).rejects.toThrow(PaneGoneError);
+    // Too large for one relay frame: refused after the first piece.
+    const before = server.agentRequests.length;
+    server.image = new Uint8Array(MAX_IMAGE_BYTES + 1);
+    await expect(backend.threadImage("20", hash, false)).rejects.toThrow(InputError);
+    expect(server.agentRequests.length - before).toBe(1);
+    await expect(backend.threadImage("404", hash, false)).rejects.toThrow(PaneGoneError);
+    await expect(backend.threadHistory("20", 5, 0)).rejects.toThrow(InputError);
+    await expect(backend.threadHistory("x", 5, 5)).rejects.toThrow(PaneGoneError);
+  });
+
+  function handlers(log: unknown[], acks?: (() => void)[]) {
+    return {
+      onOpened: (o: unknown) => log.push(["opened", o]),
+      onRecords: (r: unknown, ack: () => void) => {
+        log.push(["records", r]);
+        if (acks) acks.push(ack);
+        else ack();
+      },
+      onClosed: (reason: string) => log.push(["closed", reason]),
+      onLost: (message: string) => log.push(["lost", message]),
+    };
+  }
+
+  test("a stream opens before its first pushed records, acks them when told, and detaches", async () => {
+    const { server, backend } = setup();
+    server.pushAfterOpen = [textRecord(2, "Look"), textRecord(3, "ing")];
+    const log: unknown[] = [];
+    const acks: (() => void)[] = [];
+    const sub = await backend.openThread("20", null, handlers(log, acks));
+    await eventually(() => log.length >= 2, "pushed records");
+    expect(log[0]).toEqual([
+      "opened",
+      {
+        info: {
+          agent: "claude",
+          title: "Fix it",
+          state: "blocked",
+          model: null,
+          agentSession: "sess-1",
+          pending: [
+            { id: "ap-1", tool: "command", title: "rm -rf build", canAllowForSession: true },
+          ],
+          terminal: null,
+          link: null,
+        },
+        records: [{ seq: 1, time: 1000, event: { kind: "prompt", text: "Fix it" } }],
+        moreBefore: true,
+        restart: null,
+      },
+    ]);
+    expect(log[1]).toEqual([
+      "records",
+      [
+        { seq: 2, time: 2002, event: { kind: "textDelta", item: "m", text: "Look" } },
+        { seq: 3, time: 2003, event: { kind: "textDelta", item: "m", text: "ing" } },
+      ],
+    ]);
+    expect(server.agentRequests[0]).toEqual([2, [20, 100]]);
+    // Nothing is acknowledged until the subscriber says the records went out.
+    await Bun.sleep(50);
+    expect(server.acks).toEqual([]);
+    acks[0]?.();
+    acks[0]?.();
+    await eventually(() => server.acks.length > 0, "ack");
+    const channel = server.acks[0]?.[0] as number;
+    expect(server.acks).toEqual([[channel, 3]]);
+
+    sub.close();
+    sub.close();
+    await eventually(() => server.detached.length > 0, "detach");
+    expect(server.detached).toEqual([channel]);
+  });
+
+  test("a resumed stream passes after and reports restart; the server closing it ends it", async () => {
+    const { server, backend } = setup();
+    const log: unknown[] = [];
+    await backend.openThread("20", 9, handlers(log));
+    expect(server.agentRequests[0]).toEqual([2, [20, 100, 9]]);
+    expect((log[0] as [string, { restart: number }])[1].restart).toBe(1);
+    const channel = 40;
+    const w = new CborWriter();
+    w.array(1).str("Opened in a terminal");
+    server.pushThread(channel, Kind.ThreadClosed, w.finish().slice());
+    await eventually(() => log.length >= 2, "closed");
+    expect(log[1]).toEqual(["closed", "Opened in a terminal"]);
+  });
+
+  test("a lost connection reports every open stream lost, not closed", async () => {
+    const { server, backend } = setup();
+    const log: unknown[] = [];
+    await backend.openThread("20", null, handlers(log));
+    server.dropClients();
+    await eventually(() => log.length >= 2, "lost");
+    await Bun.sleep(20);
+    expect(log.slice(1)).toEqual([["lost", "Atur Terminal connection lost"]]);
+  });
+
+  test("thread info opens the thread for a moment", async () => {
+    const { server, backend } = setup();
+    const info = await backend.threadInfo("20");
+    expect(info.pending[0]?.id).toBe("ap-1");
+    expect(server.agentRequests[0]).toEqual([2, [20, 0]]);
+    await eventually(() => server.detached.length > 0, "detach");
+  });
+
+  test("the bridge routes and stream over the backend", async () => {
+    const { backend } = setup();
+    const call = (path: string, init?: RequestInit) =>
+      handleThreads(
+        new Request(`http://bridge${path}`, init),
+        new URL(`http://bridge${path}`),
+        backend,
+      );
+    const post = (path: string, body: unknown) =>
+      call(path, { method: "POST", body: JSON.stringify(body) });
+
+    const list = (await call("/threads")) as Response;
+    expect(list.status).toBe(200);
+    expect(((await list.json()) as { threads: unknown[] }).threads).toHaveLength(3);
+
+    const created = (await post("/threads", {
+      agent: "claude",
+      access: "full",
+      prompt: "hello",
+    })) as Response;
+    expect(created.status).toBe(201);
+    expect(((await created.json()) as { thread: { id: string } }).thread.id).toBe("77");
+
+    const history = (await call("/threads/20/history?before=9&max=2000")) as Response;
+    expect(await history.json()).toMatchObject({ moreBefore: false });
+    expect(
+      await (
+        (await post("/threads/20/answer", { approval: "ap-1", decision: "allow" })) as Response
+      ).json(),
+    ).toEqual({ ok: true });
+
+    const gone = (await post("/threads/404/interrupt", {})) as Response;
+    expect(gone.status).toBe(404);
+    expect(await gone.json()).toEqual({ error: "unknown session 404" });
+  });
+
+  test("the /thread socket sends opened first, then records, and answers pings", async () => {
+    const { server, backend } = setup();
+    server.pushAfterOpen = [textRecord(2, "Hi")];
+    const hub = new ThreadHub(backend);
+    const sent: Record<string, unknown>[] = [];
+    const closes: unknown[] = [];
+    const data = threadSocketData(new URL("http://bridge/thread?session=20"));
+    if (typeof data === "string") throw new Error(data);
+    const ws = {
+      data,
+      send: (text: string) => sent.push(JSON.parse(text) as Record<string, unknown>),
+      close: (code?: number) => closes.push(code),
+    };
+    await hub.open(ws);
+    await eventually(() => sent.length >= 2, "records");
+    expect(sent.map((m) => m.type)).toEqual(["opened", "records"]);
+    expect(sent[0]).toMatchObject({ moreBefore: true, restart: null, info: { title: "Fix it" } });
+    hub.message(ws, JSON.stringify({ type: "ping" }));
+    hub.message(ws, "not json");
+    expect(sent.at(-1)).toEqual({ type: "pong" });
+    hub.close(ws);
+    await eventually(() => server.detached.length > 0, "detach");
+
+    const missing = threadSocketData(new URL("http://bridge/thread?session=404"));
+    if (typeof missing === "string") throw new Error(missing);
+    const errors: Record<string, unknown>[] = [];
+    await hub.open({
+      data: missing,
+      send: (text: string) => errors.push(JSON.parse(text) as Record<string, unknown>),
+      close: (code?: number) => closes.push(code),
+    });
+    expect(errors).toEqual([{ type: "error", message: "unknown session 404" }]);
+    expect(closes).toEqual([1008]);
+  });
+
+  test("the /thread socket reports a lost server as an error and 1011, never closed", async () => {
+    const { server, backend } = setup();
+    const hub = new ThreadHub(backend);
+    const sent: Record<string, unknown>[] = [];
+    const closes: unknown[] = [];
+    const data = threadSocketData(new URL("http://bridge/thread?session=20&after=1"));
+    if (typeof data === "string") throw new Error(data);
+    await hub.open({
+      data,
+      send: (text: string) => sent.push(JSON.parse(text) as Record<string, unknown>),
+      close: (code?: number) => closes.push(code),
+    });
+    server.dropClients();
+    await eventually(() => closes.length > 0, "socket closed");
+    expect(sent.map((m) => m.type)).toEqual(["opened", "error"]);
+    expect(sent[1]).toEqual({ type: "error", message: "Atur Terminal connection lost" });
+    expect(closes).toEqual([1011]);
   });
 });
 

@@ -1655,6 +1655,9 @@ export const agentSessions = sqliteTable(
       .references(() => issues.id, { onDelete: "cascade" }),
     // claim_comment | usage_hook | mcp | manual
     source: text("source").notNull(),
+    // pane (a terminal pane; pane_id is the pane's id) | thread (an agent
+    // thread, ATUR-11; pane_id is the thread's Atur Terminal session id).
+    kind: text("kind").notNull().default("pane"),
     cwd: text("cwd"),
     title: text("title"),
     linkedById: text("linked_by_id"),
@@ -1687,6 +1690,74 @@ export const agentSessionSettings = sqliteTable("agent_session_settings", {
   onDone: text("on_done").notNull().default("off"),
   updatedAt: integer("updated_at").notNull(),
 });
+
+// Automations (ATUR-12): prompts that run on one of the owner's machines on a
+// schedule, a signed webhook or an issue reaching a state with a label. They
+// start a new agent thread or prompt an existing one. See services/automations.ts.
+export const automations = sqliteTable(
+  "automations",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull(),
+    name: text("name").notNull(),
+    enabled: integer("enabled").notNull().default(1),
+    // schedule | webhook | issue
+    trigger: text("trigger").notNull(),
+    // Trigger settings as JSON (services/automations.ts TriggerConfig).
+    config: text("config").notNull(),
+    machineId: text("machine_id").notNull(),
+    // new: a new thread each run | continue: a prompt to `thread_session`
+    destination: text("destination").notNull().default("new"),
+    threadSession: text("thread_session"),
+    // Atur Terminal project id (32 hex) for new threads; null = the machine's default.
+    terminalProject: text("terminal_project"),
+    agent: text("agent").notNull(),
+    model: text("model"),
+    access: text("access").notNull().default("ask"),
+    prompt: text("prompt").notNull(),
+    // Webhook HMAC secret (whsec-like, shown on create and rotate).
+    secret: text("secret"),
+    // Issue triggers: the workspace and project watched.
+    workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+    projectId: text("project_id"),
+    // Schedules: the next due time (epoch ms), null when none is left.
+    nextRunAt: integer("next_run_at"),
+    lastRunAt: integer("last_run_at"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    index("idx_automations_user").on(table.userId, table.createdAt),
+    index("idx_automations_due").on(table.enabled, table.nextRunAt),
+    index("idx_automations_trigger").on(table.trigger, table.enabled),
+  ],
+);
+
+// One row per trigger an automation saw: started | missed (machine offline) |
+// failed | filtered (webhook filters did not match) | throttled. The unique
+// dedupe key drops repeated webhook deliveries and issue triggers.
+export const automationRuns = sqliteTable(
+  "automation_runs",
+  {
+    id: text("id").primaryKey(),
+    automationId: text("automation_id")
+      .notNull()
+      .references(() => automations.id, { onDelete: "cascade" }),
+    // schedule | webhook | issue | manual
+    source: text("source").notNull(),
+    status: text("status").notNull(),
+    dedupeKey: text("dedupe_key"),
+    // `<machine>~<session>` of the thread started or prompted.
+    threadId: text("thread_id"),
+    issueId: text("issue_id"),
+    detail: text("detail"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    index("idx_automation_runs_automation").on(table.automationId, table.createdAt),
+    uniqueIndex("uq_automation_runs_dedupe").on(table.automationId, table.dedupeKey),
+  ],
+);
 
 // One-time WebSocket tickets for clients that cannot set an Authorization
 // header on a WS upgrade (the native app's noVNC WebView). Minted by an

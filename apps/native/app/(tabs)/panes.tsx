@@ -1,6 +1,6 @@
 import "@/unistyles";
 import { Ionicons } from "@expo/vector-icons";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { router, useIsFocused } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
@@ -11,6 +11,7 @@ import { DirectSessionsSection } from "@/components/direct/direct-section";
 import { usePaneActions } from "@/components/pane-actions";
 import { usePaneCreate } from "@/components/pane-create";
 import { RowListSkeleton } from "@/components/skeletons";
+import { ThreadsSection } from "@/components/thread/threads-section";
 import {
   Avatar,
   Button,
@@ -154,6 +155,7 @@ function ShellsHeader({
 
 export default function Panes() {
   const focused = useIsFocused();
+  const qc = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   const direct = useDirect();
   // Direct when the computer is connected and shares its screen; else the cloud screen (owner only).
@@ -234,6 +236,7 @@ export default function Panes() {
       onRefresh={() => {
         void me.refetch();
         void panes.refetch();
+        void qc.invalidateQueries({ queryKey: ["threads"] });
       }}
     >
       <PageHeader
@@ -275,6 +278,7 @@ export default function Panes() {
 
       <AgentAlertsCard />
       <DirectSessionsSection />
+      <ThreadsSection />
 
       {panes.isPending ? (
         <RowListSkeleton />
