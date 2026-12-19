@@ -1546,15 +1546,23 @@ describe.skipIf(!hasMuxy)("MuxyBackend against a real Muxy server", () => {
   });
 
   test("stopping the backend gives a borrowed grid back", async () => {
-    const original = await backend.geometry(paneId);
+    // A pane nobody has typed in: the server lets only the client that typed last size a
+    // session, and earlier tests typed into `paneId` through `backend`, not through `other`.
+    const pane = await backend.splitPane(paneId, "right");
     const other = new MuxyBackend({ env });
-    await other.resize({}, paneId, { cols: 60, rows: 18 });
-    await until(async () => (await backend.geometry(paneId))?.cols === 60, "phone grid");
-    await other.stop();
-    await until(
-      async () => (await backend.geometry(paneId))?.cols === original?.cols,
-      "restored grid",
-    );
+    try {
+      const original = await backend.geometry(pane.id);
+      await other.resize({}, pane.id, { cols: 60, rows: 18 });
+      await until(async () => (await backend.geometry(pane.id))?.cols === 60, "phone grid");
+      await other.stop();
+      await until(
+        async () => (await backend.geometry(pane.id))?.cols === original?.cols,
+        "restored grid",
+      );
+    } finally {
+      await other.stop();
+      await backend.closePane(pane.id);
+    }
   });
 
   test("a split is a new session in the same project, starting where the source is", async () => {
