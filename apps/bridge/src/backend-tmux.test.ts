@@ -217,7 +217,9 @@ describe.skipIf(!hasTmux)("TmuxBackend against a real tmux server", () => {
       "100",
       "-y",
       "20",
-      "env PS1='$ ' bash --norc --noprofile",
+      // A UTF-8 locale of its own: under a runner without LANG (an SSH command, launchd)
+      // bash's readline drops non-ASCII input, which is the shell, not tmux.
+      "env LC_ALL=C.UTF-8 PS1='$ ' bash --norc --noprofile",
     );
     paneId = tmux("list-panes", "-a", "-F", "#{pane_id}").split("\n")[0] ?? "";
     socketPath = tmux("display-message", "-p", "#{socket_path}");

@@ -84,7 +84,7 @@ describe("requests equal the frames Muxy encodes", () => {
     expect(pressed.kind).toBe(Kind.TerminalInput);
     expect(pressed.channel).toBe(1);
     expect(hex(keyFrame(1, key))).toBe(
-      // header (length 24, version 2, channel 1, kind 23), then [[0, [[key, press, 0, 0, text, codepoint, false]]]]
+      // header (length 24, version 2, channel 1, kind 23), then [[0, [[key, press, 0, 0, text, codepoint, true]]]]
       "18000000" +
         "0200" +
         "01000000" +
@@ -97,7 +97,7 @@ describe("requests equal the frames Muxy encodes", () => {
         "00" +
         "6161" +
         "1861" +
-        "f4",
+        "f5",
     );
     expect(hex(pasteFrame(1, new TextEncoder().encode("one\ntwo")))).toBe(
       "130000000200010000001781820181476f6e650a74776f",

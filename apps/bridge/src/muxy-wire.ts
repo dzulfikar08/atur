@@ -844,7 +844,14 @@ export interface KeyEvent {
   unshiftedCodepoint: number;
 }
 
-/** `TerminalInput::Key`: the server encodes it with the terminal's own key modes. */
+/**
+ * `TerminalInput::Key`: the server encodes it with the terminal's own key modes.
+ *
+ * `option_as_alt` is always true. The bridge sends logical keys (`alt+x`), never
+ * a Mac keyboard's Option layer, so Alt must reach the program as Meta (ESC x).
+ * Servers on macOS honour the flag (false lets Option compose a character, and a
+ * key event without text then types nothing); other platforms ignore it.
+ */
 export function keyFrame(channel: number, event: KeyEvent): Uint8Array {
   return message(channel, Kind.TerminalInput, (w) => {
     w.array(1).variant(0, 1);
@@ -855,7 +862,7 @@ export function keyFrame(channel: number, event: KeyEvent): Uint8Array {
       .uint(0)
       .str(event.text)
       .uint(event.unshiftedCodepoint)
-      .bool(false);
+      .bool(true);
   });
 }
 
