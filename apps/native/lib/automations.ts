@@ -4,12 +4,14 @@ import {
   parseRun,
   type Automation,
   type AutomationRun,
+  type AutomationWorktree,
 } from "@/lib/automation-wire";
 
 export * from "@/lib/automation-wire";
 
 // Automations (ATUR-12): the phone lists them, shows their runs, switches them
-// on and off, runs them now and deletes them. They are created on the web.
+// on and off, runs them now, deletes them, and edits an interval's period and
+// the worktree setting. They are created on the web.
 
 const base = (id: string) => `/api/me/automations/${encodeURIComponent(id)}`;
 
@@ -34,6 +36,14 @@ export const automationApi = {
   },
   setEnabled: (id: string, enabled: boolean) =>
     request<unknown>(base(id), { method: "PATCH", body: { enabled } }),
+  /** Only the fields given change; `worktree: null` turns it off. */
+  update: (
+    id: string,
+    patch: {
+      config?: { kind: "interval"; every_ms: number };
+      worktree?: AutomationWorktree | null;
+    },
+  ) => request<unknown>(base(id), { method: "PATCH", body: patch }),
   run: async (id: string): Promise<AutomationRun | null> => {
     const body = await request<{ run?: unknown }>(`${base(id)}/run`, {
       method: "POST",

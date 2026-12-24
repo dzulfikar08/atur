@@ -22,7 +22,25 @@ describe("parseBridgeFrame", () => {
   it("accepts every frame type the bridge sends", () => {
     expect(
       parse({ t: "hello", v: 1, hostname: "laptop", backend: "tmux", version: "0.3.0" }),
-    ).toEqual({ t: "hello", v: 1, hostname: "laptop", backend: "tmux", version: "0.3.0" });
+    ).toEqual({
+      t: "hello",
+      v: 1,
+      hostname: "laptop",
+      backend: "tmux",
+      version: "0.3.0",
+      features: [],
+    });
+    // Features: short lowercase names only; anything else is dropped.
+    expect(
+      parse({
+        t: "hello",
+        v: 1,
+        hostname: "mac",
+        backend: "atur-terminal",
+        version: "0.5.0",
+        features: ["thread-worktree", 7, "Bad Name", "x".repeat(40)],
+      }),
+    ).toMatchObject({ features: ["thread-worktree"] });
     expect(
       parse({ t: "hello", v: 1, hostname: "mac", backend: "muxy", version: "0.9.0" }),
     ).toMatchObject({ t: "hello", backend: "muxy" });

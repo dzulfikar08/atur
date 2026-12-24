@@ -40,7 +40,13 @@ describe.skipIf(!sqliteSupported)("agent thread routes", () => {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   const audit = () => t.db.select().from(schema.paneAudit);
-  const online = { hostname: "h", backend: "atur-terminal", version: "0.5.0", connected_at: 1 };
+  const online = {
+    hostname: "h",
+    backend: "atur-terminal",
+    version: "0.5.0",
+    features: [],
+    connected_at: 1,
+  };
 
   beforeEach(async () => {
     t = await createTestDb();

@@ -153,6 +153,7 @@ describe.skipIf(!sqliteSupported)("/api/me/machines", () => {
         hostname: "box",
         backend: "tmux",
         version: "0.3.0",
+        features: [],
         connected_at: 1,
       };
 

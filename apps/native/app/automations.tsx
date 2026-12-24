@@ -7,7 +7,7 @@ import { EmptyState, ErrorNote, ListGroup, ListRow, Screen, SectionTitle } from 
 import { automationApi, describeRun, describeTrigger } from "@/lib/automations";
 import { SERVER_URL } from "@/lib/config";
 
-/** The user's automations (ATUR-12); they are created and edited on the web. */
+/** The user's automations (ATUR-12); created on the web, opened here to run, switch or edit an interval and its worktree. */
 export default function Automations() {
   const list = useQuery({
     queryKey: ["automations"],

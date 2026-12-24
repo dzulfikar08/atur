@@ -63,6 +63,56 @@ describe("thread routes", () => {
     expect(calls).toHaveLength(1);
   });
 
+  test("worktree start: project and worktree checked, never falls back to a plain start", async () => {
+    const project = "a".repeat(32);
+    const started = { thread: { id: "6" }, worktree: { branch: "atur-auto-x" } };
+    const { backend, calls } = stub({
+      startThreadInWorktree: async (...args: unknown[]) => {
+        calls.push(["worktree", ...args.slice(0, 2)]);
+        return started as never;
+      },
+    });
+    const ok = {
+      agent: "claude",
+      access: "full",
+      prompt: "Update deps",
+      project,
+      worktree: { base_ref: "main", from_origin: true, name: "Deps" },
+    };
+    expect(await call(backend, "/threads/worktree", post(ok))).toEqual({
+      status: 201,
+      body: started,
+    });
+    expect(calls).toEqual([
+      [
+        "worktree",
+        {
+          agent: "claude",
+          access: "full",
+          prompt: "Update deps",
+          project,
+          model: undefined,
+        },
+        { baseRef: "main", fromOrigin: true, name: "Deps" },
+      ],
+    ]);
+    for (const bad of [
+      { ...ok, project: undefined },
+      { ...ok, worktree: undefined },
+      { ...ok, worktree: { base_ref: "-b" } },
+      { ...ok, worktree: { base_ref: "main && id" } },
+    ]) {
+      expect(await call(backend, "/threads/worktree", post(bad))).toMatchObject({ status: 400 });
+    }
+    expect(calls).toHaveLength(1);
+    // A backend that can't: 501, and no plain start either.
+    const plain = stub();
+    expect(await call(plain.backend, "/threads/worktree", post(ok))).toMatchObject({
+      status: 501,
+    });
+    expect(plain.calls).toEqual([]);
+  });
+
   test("other paths are not thread routes", async () => {
     const { backend } = stub();
     expect(await call(backend, "/panes")).toBeNull();
@@ -109,6 +159,8 @@ describe("thread routes", () => {
       { ...ok, access: "all" },
       { ...ok, prompt: "" },
       { ...ok, project: "Home" },
+      // What an older Worker would send for a worktree automation (rollback guard).
+      { ...ok, project: `wt:${"a".repeat(32)}` },
       { ...ok, model: 5 },
     ]) {
       expect(await call(backend, "/threads", post(bad))).toMatchObject({ status: 400 });

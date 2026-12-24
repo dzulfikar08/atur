@@ -55,7 +55,7 @@ interface BridgeAttachment {
   userId: string;
   gen: string;
   connectedAt: number;
-  hello: { hostname: string; backend: string; version: string } | null;
+  hello: { hostname: string; backend: string; version: string; features?: string[] } | null;
 }
 
 interface ClientAttachment {
@@ -131,6 +131,7 @@ export class BridgeRelay extends DurableObject<Env> {
         hostname: att.hello?.hostname ?? null,
         backend: att.hello?.backend ?? null,
         version: att.hello?.version ?? null,
+        features: att.hello?.features ?? [],
         connected_at: att.connectedAt,
       };
     }
@@ -297,7 +298,12 @@ export class BridgeRelay extends DurableObject<Env> {
   private fromBridge(ws: WebSocket, att: BridgeAttachment, frame: BridgeFrame): void {
     switch (frame.t) {
       case "hello":
-        att.hello = { hostname: frame.hostname, backend: frame.backend, version: frame.version };
+        att.hello = {
+          hostname: frame.hostname,
+          backend: frame.backend,
+          version: frame.version,
+          features: frame.features,
+        };
         ws.serializeAttachment(att);
         this.touchLastSeen(att.machineId, false);
         return;

@@ -3,7 +3,7 @@ import type { Env } from "../lib/env";
 import type { DbClient } from "../db/index";
 import * as schema from "../db/schema";
 import { relayStub } from "../lib/relay";
-import { prefixPaneId, type RelayResponse } from "../lib/relayProtocol";
+import { prefixPaneId, type RelayOnlineMachine, type RelayResponse } from "../lib/relayProtocol";
 import * as sessions from "./agentSessions";
 import { issueLink, issuePrompt } from "./threadTurn";
 
@@ -86,6 +86,21 @@ export async function onlineMachineIds(env: Env, userId: string): Promise<Set<st
   }
 }
 
+/** The user's machines connected to the relay now, with what their bridges announced. */
+export async function onlineMachines(
+  env: Env,
+  userId: string,
+): Promise<Map<string, RelayOnlineMachine>> {
+  const stub = relayStub(env, userId);
+  if (!stub) return new Map();
+  try {
+    return new Map(Object.entries(await stub.onlineMachines()));
+  } catch (err) {
+    console.error("relay machine list failed:", err);
+    return new Map();
+  }
+}
+
 export const ok = (res: RelayResponse | null): res is RelayResponse =>
   res !== null && res.status >= 200 && res.status < 300;
 
@@ -106,6 +121,11 @@ export interface StartInput {
   issue?: sessions.IssueForUser | null;
   /** Audit marker, such as `automation=<id>`. */
   via?: string;
+  /**
+   * The bridge route: `/threads`, or `/threads/worktree` (body.worktree set),
+   * which only bridges with the `thread-worktree` feature know.
+   */
+  path?: "/threads" | "/threads/worktree";
 }
 
 export interface StartResult {
@@ -114,6 +134,8 @@ export interface StartResult {
   thread: Record<string, unknown> | null;
   /** `<machine>~<session>` when started. */
   threadId: string | null;
+  /** `/threads/worktree`: the worktree the bridge made (branch, directory, base, commit). */
+  worktree: Record<string, unknown> | null;
 }
 
 /**
@@ -131,10 +153,12 @@ export async function startThread(env: Env, db: DbClient, input: StartInput): Pr
     body.prompt = issuePrompt({ ...ref, descriptionHtml: issue.issue.descriptionHtml }, note);
     body.link = issueLink(ref);
   }
-  const res = await callBridge(env, userId, machineId, "POST", "/threads", JSON.stringify(body));
-  if (!ok(res)) return { res, thread: null, threadId: null };
+  const path = input.path ?? "/threads";
+  const res = await callBridge(env, userId, machineId, "POST", path, JSON.stringify(body));
+  if (!ok(res)) return { res, thread: null, threadId: null, worktree: null };
   const started = parseJson(new TextDecoder().decode(res.body));
   const thread = isRecord(started) && isRecord(started.thread) ? started.thread : null;
+  const worktree = isRecord(started) && isRecord(started.worktree) ? started.worktree : null;
   const session = typeof thread?.id === "string" ? thread.id : null;
   const threadId = session ? prefixPaneId(machineId, session) : null;
   await auditThread(
@@ -145,6 +169,7 @@ export async function startThread(env: Env, db: DbClient, input: StartInput): Pr
       access: body.access,
       issue: issue?.key,
       via: input.via,
+      worktree: typeof worktree?.branch === "string" ? worktree.branch : undefined,
     })}`,
   );
   if (issue && session) {
@@ -170,7 +195,7 @@ export async function startThread(env: Env, db: DbClient, input: StartInput): Pr
       console.error(`thread ${threadId} issue link failed:`, err);
     }
   }
-  return { res, thread, threadId };
+  return { res, thread, threadId, worktree };
 }
 
 /** Sends a prompt to a thread (it runs after the current turn) and audits it. */

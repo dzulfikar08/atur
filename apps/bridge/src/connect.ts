@@ -5,7 +5,7 @@
  * The Worker's `BridgeRelay` Durable Object multiplexes everything over this
  * one socket as JSON text frames (binary payloads base64 in `b64`):
  *
- *   bridge -> cloud  hello {v,hostname,backend,version}
+ *   bridge -> cloud  hello {v,hostname,backend,version,features}
  *                    res   {id,status,headers,b64}            answer to a req
  *                    data  {sid,text|b64}  close {sid,code?,reason?}
  *                    event {event}                            agent push event
@@ -18,6 +18,13 @@
  */
 
 export const DEFAULT_ATUR_URL = "https://app.diatur.com";
+
+/**
+ * Hello `features`: what this bridge can do beyond the base routes. Atur Cloud
+ * checks them before it relies on a route an older bridge would not know.
+ * `thread-worktree`: `POST /threads/worktree` (a thread in a new Git worktree).
+ */
+export const FEATURE_THREAD_WORKTREE = "thread-worktree";
 
 const CONNECT_PATH = "/api/bridge/connect";
 /** Cloud times a req out at 15 s; answer a little earlier with a clean 504. */
@@ -71,6 +78,8 @@ export interface RelayConfig {
   localToken: string;
   backend: "herdr" | "tmux" | "atur-terminal";
   version: string;
+  /** Sent in the hello (see FEATURE_THREAD_WORKTREE). */
+  features?: string[];
   hostname?: string;
   log?: (msg: string) => void;
   minBackoffMs?: number;
@@ -231,6 +240,7 @@ export class RelayConnector {
         hostname: this.cfg.hostname ?? "unknown",
         backend: this.cfg.backend,
         version: this.cfg.version,
+        features: this.cfg.features ?? [],
       });
       // Announced once the socket survives a moment: a server that accepts then
       // closes at once (4401/4402) must not log "connected" on every retry.

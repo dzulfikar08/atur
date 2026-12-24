@@ -5,6 +5,9 @@
  *
  *   GET  /threads                         -> {supported, threads, projects, agents}
  *   POST /threads  {project?,agent,model?,access,prompt,link?} -> 201 {thread}
+ *   POST /threads/worktree {project,agent,model?,access,prompt,link?,
+ *        worktree:{base_ref?,from_origin?,name?}} -> 201 {thread, worktree}
+ *        (a new Git worktree each time; never the project's own folder)
  *   GET  /threads/:id/history?before&max  -> {records, moreBefore}  (no before: the newest)
  *   POST /threads/:id/prompt {text}       -> {ok:true}
  *   POST /threads/:id/interrupt           -> {ok:true}
@@ -34,6 +37,7 @@ import {
   type ThreadLinkJson,
   type ThreadListJson,
 } from "./thread-json";
+import { parseWorktreeRequest } from "./worktree-git";
 
 /** A prompt may be 1 MiB; JSON escaping can grow it. */
 const MAX_BODY_BYTES = 3 * 1024 * 1024;
@@ -156,6 +160,29 @@ export async function handleThreads(
       const thread = await need(threads).startThread(opts);
       console.log(`thread started: ${thread.id} ${thread.agent} in ${thread.directory}`);
       return Response.json({ thread }, { status: 201 });
+    }
+    if (pathname === "/threads/worktree" && req.method === "POST") {
+      const body = await readJson(req);
+      const opts = startOptions(body);
+      if (opts.project === undefined) {
+        throw new InputError("project is required: a worktree is made of a Git project, not Home");
+      }
+      const worktree = parseWorktreeRequest(body.worktree);
+      const backendThreads = need(threads);
+      if (!backendThreads.startThreadInWorktree) {
+        throw new ThreadsUnsupportedError(
+          "this terminal backend can't start threads in a worktree",
+        );
+      }
+      const started = await backendThreads.startThreadInWorktree(
+        { ...opts, project: opts.project },
+        worktree,
+        req.signal,
+      );
+      console.log(
+        `thread started: ${started.thread.id} ${started.thread.agent} in worktree ${started.worktree.branch} (${started.worktree.directory})`,
+      );
+      return Response.json(started, { status: 201 });
     }
     const image = IMAGE_ROUTE.exec(pathname);
     if (image && req.method === "GET") {

@@ -1,0 +1,1 @@
+ALTER TABLE `automations` ADD `worktree` text;

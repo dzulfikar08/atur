@@ -98,10 +98,62 @@ function copy(text: string, what: string) {
 
 const localTimezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
+const MINUTE_MS = 60_000;
+const UNIT_MS = { minutes: MINUTE_MS, hours: 60 * MINUTE_MS, days: 24 * 60 * MINUTE_MS };
+type IntervalUnit = keyof typeof UNIT_MS;
+/** The server's bounds for an interval: 5 minutes to 30 days, whole minutes. */
+const MIN_INTERVAL_MS = 5 * MINUTE_MS;
+const MAX_INTERVAL_MS = 30 * UNIT_MS.days;
+
+/** "every 3 hours", "every 90 minutes" */
+export function describeEvery(ms: number): string {
+  for (const unit of ["days", "hours", "minutes"] as const) {
+    if (ms % UNIT_MS[unit] === 0) {
+      const n = ms / UNIT_MS[unit];
+      return `every ${n === 1 ? unit.slice(0, -1) : `${n} ${unit}`}`;
+    }
+  }
+  return `every ${Math.round(ms / MINUTE_MS)} minutes`;
+}
+
+/** The largest unit that divides `ms` evenly, for the form. */
+function everyOf(ms: number): { every: string; unit: IntervalUnit } {
+  for (const unit of ["days", "hours", "minutes"] as const) {
+    if (ms % UNIT_MS[unit] === 0) return { every: String(ms / UNIT_MS[unit]), unit };
+  }
+  return { every: String(Math.round(ms / MINUTE_MS)), unit: "minutes" };
+}
+
+/** Same rule as the server: a branch, tag or commit; no leading dash or shell characters. */
+export function validBaseRef(ref: string): boolean {
+  return (
+    /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(ref) &&
+    !ref.includes("..") &&
+    !ref.includes("//") &&
+    !ref.endsWith("/") &&
+    !ref.endsWith(".") &&
+    !ref.endsWith(".lock")
+  );
+}
+
+/** "new worktree each run from origin/main" */
+export function worktreeText(w: { base_ref: string | null; from_origin: boolean }): string {
+  const from = w.base_ref
+    ? `${w.from_origin ? "origin/" : ""}${w.base_ref.replace(/^origin\//, "")}`
+    : w.from_origin
+      ? "origin's default branch"
+      : "the default branch";
+  return `new worktree each run from ${from}`;
+}
+
 function describeTrigger(a: Automation): string {
   if (a.trigger === "schedule") {
     const c = a.config as AutomationScheduleConfig;
     if (c.kind === "once") return `Once, ${new Date(c.at).toLocaleString()}`;
+    if (c.kind === "interval") {
+      const every = describeEvery(c.every_ms);
+      return every.charAt(0).toUpperCase() + every.slice(1);
+    }
     const days =
       c.days.length === 7
         ? "every day"
@@ -251,6 +303,7 @@ function AutomationRow({
     machineName,
     AGENT_LABEL[automation.agent] ?? automation.agent,
     automation.destination === "continue" ? "continues a thread" : null,
+    automation.worktree ? worktreeText(automation.worktree) : null,
     next,
   ]
     .filter(Boolean)
@@ -359,7 +412,16 @@ interface Draft {
   destination: "new" | "continue";
   thread: string | null;
   prompt: string;
-  scheduleKind: "daily" | "once";
+  scheduleKind: "daily" | "once" | "interval";
+  /** Interval: how many `everyUnit`s. */
+  every: string;
+  everyUnit: IntervalUnit;
+  /** Interval: `datetime-local` of the first run; "" = one period from now (or, when editing, keep the phase). */
+  firstRun: string;
+  /** Run in a new Git worktree each time (new threads in a project only). */
+  worktree: boolean;
+  baseRef: string;
+  fromOrigin: boolean;
   time: string;
   days: number[];
   timezone: string;
@@ -386,6 +448,12 @@ function draftOf(a: Automation | null): Draft {
     thread: null,
     prompt: "",
     scheduleKind: "daily",
+    every: "1",
+    everyUnit: "hours",
+    firstRun: "",
+    worktree: false,
+    baseRef: "",
+    fromOrigin: true,
     time: "09:00",
     days: [1, 2, 3, 4, 5],
     timezone: localTimezone(),
@@ -410,6 +478,9 @@ function draftOf(a: Automation | null): Draft {
     destination: a.destination,
     thread: a.thread,
     prompt: a.prompt,
+    worktree: a.worktree !== null,
+    baseRef: a.worktree?.base_ref ?? "",
+    fromOrigin: a.worktree?.from_origin ?? true,
   };
   if (a.trigger === "schedule") {
     const c = a.config as AutomationScheduleConfig;
@@ -420,7 +491,9 @@ function draftOf(a: Automation | null): Draft {
         days: c.days,
         timezone: c.timezone,
       });
-    else {
+    else if (c.kind === "interval") {
+      Object.assign(d, { scheduleKind: "interval", ...everyOf(c.every_ms) });
+    } else {
       const local = new Date(c.at - new Date(c.at).getTimezoneOffset() * 60_000);
       Object.assign(d, {
         scheduleKind: "once",
@@ -556,7 +629,14 @@ function AutomationEditor({
       config =
         d.scheduleKind === "once"
           ? { kind: "once", at: new Date(d.at).getTime() }
-          : { kind: "daily", time: d.time, days: d.days, timezone: d.timezone };
+          : d.scheduleKind === "interval"
+            ? {
+                kind: "interval",
+                every_ms: everyMs,
+                // Left out: the server keeps the saved phase, or starts one period from now.
+                ...(d.firstRun ? { anchor: new Date(d.firstRun).getTime() } : {}),
+              }
+            : { kind: "daily", time: d.time, days: d.days, timezone: d.timezone };
     } else if (d.trigger === "webhook") {
       config = {
         events: d.events
@@ -575,6 +655,7 @@ function AutomationEditor({
       config = { label_id: d.label ?? "", state_id: state ?? "" };
     }
     const destination = d.trigger === "issue" ? "new" : d.destination;
+    const inProject = destination === "new" && d.project !== HOME;
     return {
       name: d.name.trim(),
       trigger: d.trigger,
@@ -582,7 +663,11 @@ function AutomationEditor({
       machine: machineId ?? "",
       destination,
       thread: destination === "continue" ? d.thread : null,
-      project: destination === "new" && d.project !== HOME ? d.project : null,
+      project: inProject ? d.project : null,
+      worktree:
+        inProject && d.worktree
+          ? { base_ref: d.baseRef.trim() || null, from_origin: d.fromOrigin }
+          : null,
       agent: agent ?? "",
       access: d.access,
       prompt: d.prompt,
@@ -613,13 +698,28 @@ function AutomationEditor({
     onError: (err) => toast.error(errorText(err, "Could not save the automation")),
   });
 
+  const everyMs = Math.round(Number(d.every) * UNIT_MS[d.everyUnit]);
+  const everyOk =
+    Number.isFinite(everyMs) &&
+    everyMs % MINUTE_MS === 0 &&
+    everyMs >= MIN_INTERVAL_MS &&
+    everyMs <= MAX_INTERVAL_MS;
+  const canWorktree = d.destination === "new" || d.trigger === "issue";
+  const baseRefOk = d.baseRef.trim() === "" || validBaseRef(d.baseRef.trim());
   const ready =
     d.name.trim() !== "" &&
+    // A worktree needs a project: after a machine change the user picks one (or unticks it).
+    (!d.worktree || !canWorktree || (d.project !== HOME && baseRefOk)) &&
     !!machineId &&
     !!agent &&
     (d.trigger === "issue" || d.destination === "continue" || d.prompt.trim() !== "") &&
     (d.destination === "new" || d.trigger === "issue" || !!d.thread) &&
-    (d.trigger !== "schedule" || (d.scheduleKind === "daily" ? d.days.length > 0 : d.at !== "")) &&
+    (d.trigger !== "schedule" ||
+      (d.scheduleKind === "daily"
+        ? d.days.length > 0
+        : d.scheduleKind === "interval"
+          ? everyOk
+          : d.at !== "")) &&
     (d.trigger !== "issue" || (!!d.workspace && !!d.issueProject && !!d.label && !!state));
 
   return (
@@ -671,13 +771,60 @@ function AutomationEditor({
             <div className="space-y-3 rounded-md border p-3">
               <Pick
                 value={d.scheduleKind}
-                onChange={(v) => set({ scheduleKind: v as "daily" | "once" })}
+                onChange={(v) => set({ scheduleKind: v as Draft["scheduleKind"] })}
                 options={[
                   { value: "daily", label: "Repeats on chosen days" },
+                  { value: "interval", label: "Repeats every few minutes, hours or days" },
                   { value: "once", label: "Once" },
                 ]}
               />
-              {d.scheduleKind === "daily" ? (
+              {d.scheduleKind === "interval" ? (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="Every" htmlFor="automation-every">
+                      <Input
+                        id="automation-every"
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={d.every}
+                        aria-invalid={!everyOk}
+                        onChange={(e) => set({ every: e.target.value })}
+                      />
+                    </Field>
+                    <Field label="Unit">
+                      <Pick
+                        value={d.everyUnit}
+                        onChange={(v) => set({ everyUnit: v as IntervalUnit })}
+                        options={[
+                          { value: "minutes", label: "Minutes" },
+                          { value: "hours", label: "Hours" },
+                          { value: "days", label: "Days" },
+                        ]}
+                      />
+                    </Field>
+                  </div>
+                  <Field label="First run (optional)" htmlFor="automation-first-run">
+                    <Input
+                      id="automation-first-run"
+                      type="datetime-local"
+                      value={d.firstRun}
+                      onChange={(e) => set({ firstRun: e.target.value })}
+                    />
+                  </Field>
+                  <p className="text-xs text-muted-foreground">
+                    {everyOk
+                      ? `Runs ${describeEvery(everyMs)}, ${
+                          d.firstRun
+                            ? `from ${new Date(d.firstRun).toLocaleString()}`
+                            : editing
+                              ? "keeping its current times"
+                              : "first one period from now"
+                        }. Runs missed while it was off or the machine was asleep are skipped, not caught up.`
+                      : "Choose 5 minutes to 30 days, in whole minutes."}
+                  </p>
+                </>
+              ) : d.scheduleKind === "daily" ? (
                 <>
                   <div className="flex flex-wrap gap-1.5" role="group" aria-label="Days">
                     {DAYS.map((name, i) => {
@@ -920,6 +1067,65 @@ function AutomationEditor({
                 ]}
               />
             </Field>
+          ) : null}
+          {!canWorktree && d.worktree ? (
+            <p className="-mt-2 text-xs text-muted-foreground">
+              Sending to an existing thread turns off &ldquo;Run in a new Git worktree each
+              time&rdquo;: the run happens in that thread&rsquo;s folder.
+            </p>
+          ) : null}
+          {canWorktree ? (
+            <div className="space-y-3 rounded-md border p-3">
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={d.worktree}
+                  onChange={(e) => set({ worktree: e.target.checked })}
+                />
+                <span>
+                  Run in a new Git worktree each time
+                  <span className="block text-xs text-muted-foreground">
+                    A new branch and folder per run, so the agent never works next to your
+                    uncommitted changes. If the worktree can't be made, the run fails and nothing
+                    starts. Worktrees are not deleted for you.
+                  </span>
+                </span>
+              </label>
+              {d.worktree && d.project === HOME ? (
+                <p className="text-xs text-destructive">
+                  Choose a project above: the worktree is made from its Git repository. Home
+                  can&rsquo;t hold worktrees.
+                </p>
+              ) : null}
+              {d.worktree ? (
+                <>
+                  <Field label="Branch from (optional)" htmlFor="automation-base-ref">
+                    <Input
+                      id="automation-base-ref"
+                      placeholder="The repository's default branch"
+                      maxLength={200}
+                      value={d.baseRef}
+                      aria-invalid={!baseRefOk}
+                      onChange={(e) => set({ baseRef: e.target.value })}
+                    />
+                  </Field>
+                  {!baseRefOk ? (
+                    <p className="-mt-2 text-xs text-destructive">
+                      Use a branch, tag or commit name: letters, digits, . _ / -
+                    </p>
+                  ) : null}
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={d.fromOrigin}
+                      onChange={(e) => set({ fromOrigin: e.target.checked })}
+                    />
+                    Fetch from origin first and branch from its version
+                  </label>
+                </>
+              ) : null}
+            </div>
           ) : null}
 
           <Field

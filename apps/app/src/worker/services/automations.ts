@@ -5,11 +5,13 @@ import { z } from "zod";
 import type { DbClient } from "../db/index";
 import * as schema from "../db/schema";
 import type { Env } from "../lib/env";
+import { parseOr400 } from "../lib/validate";
 import { prefixPaneId, splitPaneId } from "../lib/relayProtocol";
 import * as workspaceRepo from "../repositories/workspaces";
 import * as machines from "./bridgeMachines";
 import * as sessions from "./agentSessions";
-import { bridgeError, ok, onlineMachineIds, promptThread, startThread } from "./agentThreadStart";
+import { FEATURE_THREAD_WORKTREE } from "../lib/relayProtocol";
+import { bridgeError, ok, onlineMachines, promptThread, startThread } from "./agentThreadStart";
 import { cutBytes } from "./threadTurn";
 
 // Automations (ATUR-12): a prompt that runs on one of the owner's machines
@@ -82,8 +84,27 @@ const validTimezone = (tz: string): boolean => {
   }
 };
 
+/** What this Worker supports beyond the first version, for clients that may be newer than it. */
+export const FEATURES = ["interval", "worktree"] as const;
+
+/** Interval schedules: whole minutes (the cron runs each minute), 5 min to 30 days. */
+export const MIN_INTERVAL_MS = 5 * 60 * 1000;
+export const MAX_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
+
 const scheduleConfig = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("once"), at: z.number().int().positive() }),
+  z.object({
+    kind: z.literal("interval"),
+    every_ms: z
+      .number()
+      .int()
+      .min(MIN_INTERVAL_MS, "every_ms must be at least 5 minutes")
+      .max(MAX_INTERVAL_MS, "every_ms must be at most 30 days")
+      .refine((ms) => ms % MINUTE === 0, "every_ms must be whole minutes"),
+    /** Runs fall on anchor + k * every_ms; filled in when absent (triggerFields). */
+    anchor: z.number().int().positive().optional(),
+  }),
   z.object({
     kind: z.literal("daily"),
     time: z.string().regex(TIME, "time must be HH:MM"),
@@ -121,6 +142,41 @@ const issueConfig = z.object({
   armed_at: z.number().int().optional(),
 });
 
+/**
+ * A Git ref a worktree may branch from (branch, tag or commit), as strict as
+ * the bridge's check: starts with a letter or digit (never `-`, so never an
+ * option), and none of `..`, `//`, a trailing `/` or `.`, `.lock`, spaces or
+ * shell characters.
+ */
+const BASE_REF = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
+export function validBaseRef(ref: string): boolean {
+  return (
+    BASE_REF.test(ref) &&
+    !ref.includes("..") &&
+    !ref.includes("//") &&
+    !ref.endsWith("/") &&
+    !ref.endsWith(".") &&
+    !ref.endsWith(".lock")
+  );
+}
+
+/**
+ * Each run in a new Git worktree of the automation's project: from `base_ref`
+ * (null = the repository's default branch), fetched from origin first when
+ * `from_origin`.
+ */
+export const worktreeSchema = z.object({
+  base_ref: z
+    .string()
+    .trim()
+    .max(200)
+    .nullish()
+    .transform((ref) => (ref ? ref : null))
+    .refine((ref) => ref === null || validBaseRef(ref), "base_ref is not a valid Git ref name"),
+  from_origin: z.boolean().default(false),
+});
+export type WorktreeConfig = z.infer<typeof worktreeSchema>;
+
 export type ScheduleConfig = z.infer<typeof scheduleConfig>;
 export type WebhookConfig = z.infer<typeof webhookConfig>;
 export type IssueConfig = z.infer<typeof issueConfig>;
@@ -137,6 +193,8 @@ const base = {
   model: z.string().min(1).max(100).nullish(),
   access: z.enum(ACCESS).default("ask"),
   prompt: z.string().max(MAX_PROMPT).default(""),
+  /** New threads only; null or absent = the project's own folder. */
+  worktree: worktreeSchema.nullish(),
 };
 
 export const createSchema = z.discriminatedUnion("trigger", [
@@ -163,6 +221,8 @@ export const updateSchema = z.object({
   model: base.model,
   access: z.enum(ACCESS).optional(),
   prompt: z.string().max(MAX_PROMPT).optional(),
+  /** Absent = unchanged (older clients never clear it), null = off. */
+  worktree: worktreeSchema.nullish(),
   config: z.unknown().optional(),
   workspace_id: z.string().min(1).optional(),
   project_id: z.string().min(1).optional(),
@@ -223,6 +283,15 @@ function zonedDay(t: number, timeZone: string): { y: number; m: number; d: numbe
 /** The first run strictly after `after`, or null when there is none. */
 export function nextRun(config: ScheduleConfig, after: number): number | null {
   if (config.kind === "once") return config.at > after ? config.at : null;
+  if (config.kind === "interval") {
+    // The first slot after `after`, counted from the anchor: no drift, and
+    // periods that passed (an outage, a pause, an edit) are skipped, not caught up.
+    const anchor = config.anchor ?? after;
+    const every = config.every_ms;
+    // No runs before the anchor: a future anchor is the first run.
+    const k = Math.max(0, Math.floor((after - anchor) / every) + 1);
+    return anchor + k * every;
+  }
   const [hh, mm] = config.time.split(":").map(Number) as [number, number];
   const today = zonedDay(after, config.timezone);
   for (let i = 0; i < 9; i++) {
@@ -353,6 +422,7 @@ export interface AutomationWire {
   destination: "new" | "continue";
   thread: string | null;
   project: string | null;
+  worktree: WorktreeConfig | null;
   agent: string;
   model: string | null;
   access: string;
@@ -399,6 +469,18 @@ function parseConfig(a: Automation): unknown {
   }
 }
 
+/** The stored worktree setting; an unreadable one reads as on with defaults (fail closed). */
+export function worktreeOf(a: Pick<Automation, "worktree">): WorktreeConfig | null {
+  if (a.worktree === null) return null;
+  try {
+    const parsed = worktreeSchema.safeParse(JSON.parse(a.worktree));
+    if (parsed.success) return parsed.data;
+  } catch {
+    // Falls through: still a worktree automation.
+  }
+  return { base_ref: null, from_origin: false };
+}
+
 export function wire(a: Automation, lastRun: AutomationRun | null = null): AutomationWire {
   const config = parseConfig(a);
   if (a.trigger === "issue" && config && typeof config === "object") {
@@ -413,7 +495,8 @@ export function wire(a: Automation, lastRun: AutomationRun | null = null): Autom
     machine: a.machineId,
     destination: a.destination === "continue" ? "continue" : "new",
     thread: a.threadSession ? prefixPaneId(a.machineId, a.threadSession) : null,
-    project: a.terminalProject,
+    project: projectOf(a),
+    worktree: worktreeOf(a),
     agent: a.agent,
     model: a.model,
     access: a.access,
@@ -502,10 +585,70 @@ function checkAccess(trigger: Trigger, access: string): void {
   }
 }
 
+/** A worktree needs a new thread in a Git project (Home holds no worktrees). */
+function checkWorktree(
+  worktree: WorktreeConfig | null,
+  destination: "new" | "continue",
+  project: string | null,
+): void {
+  if (!worktree) return;
+  if (destination !== "new") {
+    throw new HTTPException(400, {
+      message:
+        "worktree needs a new thread; an automation that continues a thread runs in that thread's folder",
+    });
+  }
+  if (!project) {
+    throw new HTTPException(400, {
+      message: "worktree needs an Atur Terminal project (a Git repository), not Home",
+    });
+  }
+}
+
+/**
+ * Rollback guard: a worktree automation's project is stored as `wt:<id>`. An
+ * older Worker, which ignores `worktree`, then sends `project: "wt:…"` and the
+ * bridge refuses it ("project must be an Atur Terminal project id"), so it
+ * never starts such a run in the project's main folder. Only this file reads
+ * the column (projectOf); the prefix never reaches a reply.
+ */
+const WORKTREE_PROJECT = "wt:";
+
+export function storedProject(project: string | null, worktree: boolean): string | null {
+  return project && worktree ? `${WORKTREE_PROJECT}${project}` : project;
+}
+
+/** The Atur Terminal project id, without the rollback guard's prefix. */
+export function projectOf(a: Pick<Automation, "terminalProject">): string | null {
+  const p = a.terminalProject;
+  return p?.startsWith(WORKTREE_PROJECT) ? p.slice(WORKTREE_PROJECT.length) : p;
+}
+
+const worktreeJson = (w: WorktreeConfig | null) =>
+  w ? JSON.stringify({ base_ref: w.base_ref, from_origin: w.from_origin }) : null;
+
 async function requireMachine(db: DbClient, userId: string, machineId: string): Promise<void> {
   if (!(await machines.findOwned(db, userId, machineId))) {
     throw new HTTPException(403, { message: "not one of your machines" });
   }
+}
+
+/** `t` rounded up to a whole minute. */
+const ceilMinute = (t: number) => Math.ceil(t / MINUTE) * MINUTE;
+
+/**
+ * An interval's anchor when the request leaves it out: the stored one when the
+ * schedule already was an interval (an edit keeps its phase), else the next
+ * whole minute plus one period: the first run is one period from now.
+ */
+function withAnchor(config: ScheduleConfig, previous: unknown, now: number): ScheduleConfig {
+  if (config.kind !== "interval" || config.anchor !== undefined) return config;
+  const before = scheduleConfig.safeParse(previous);
+  const anchor =
+    before.success && before.data.kind === "interval" && before.data.anchor !== undefined
+      ? before.data.anchor
+      : ceilMinute(now) + config.every_ms;
+  return { ...config, anchor };
 }
 
 /** Fields derived from a trigger's config: the stored JSON and the next run. */
@@ -513,18 +656,19 @@ function triggerFields(
   trigger: Trigger,
   rawConfig: unknown,
   now: number,
+  previous?: unknown,
 ): { config: string; nextRunAt: number | null } {
   if (trigger === "schedule") {
-    const config = scheduleConfig.parse(rawConfig);
+    const config = withAnchor(parseOr400(scheduleConfig, rawConfig), previous, now);
     return { config: JSON.stringify(config), nextRunAt: nextRun(config, now) };
   }
   if (trigger === "webhook") {
     return {
-      config: JSON.stringify(webhookConfig.parse(rawConfig)),
+      config: JSON.stringify(parseOr400(webhookConfig, rawConfig)),
       nextRunAt: null,
     };
   }
-  const config = issueConfig.omit({ armed_at: true }).parse(rawConfig);
+  const config = parseOr400(issueConfig.omit({ armed_at: true }), rawConfig);
   return {
     config: JSON.stringify({ ...config, armed_at: now }),
     nextRunAt: null,
@@ -558,6 +702,10 @@ export async function create(
     });
   }
   checkAccess(input.trigger, input.access);
+  const terminalProject = input.destination === "new" ? (input.project ?? null) : null;
+  const worktree = input.worktree ?? null;
+  checkWorktree(worktree, input.destination, terminalProject);
+  const storedTerminalProject = storedProject(terminalProject, worktree !== null);
   const secret = input.trigger === "webhook" ? newSecret() : null;
   const row: Automation = {
     id: uuid(),
@@ -569,7 +717,8 @@ export async function create(
     machineId: input.machine,
     destination: input.destination,
     threadSession: session,
-    terminalProject: input.destination === "new" ? (input.project ?? null) : null,
+    terminalProject: storedTerminalProject,
+    worktree: worktreeJson(worktree),
     agent: input.agent,
     model: input.model ?? null,
     access: input.access,
@@ -688,8 +837,15 @@ export async function update(
   if (input.model !== undefined) changes.model = input.model ?? null;
   if (input.access !== undefined) changes.access = input.access;
   if (input.prompt !== undefined) changes.prompt = input.prompt;
-  if (input.project !== undefined) changes.terminalProject = input.project ?? null;
-  if (destination !== "new") changes.terminalProject = null;
+  let project = input.project !== undefined ? (input.project ?? null) : projectOf(row);
+  if (destination !== "new") project = null;
+  const worktree =
+    input.worktree !== undefined ? worktreeJson(input.worktree ?? null) : row.worktree;
+  // Checked on every save: an older client that moves it to `continue` or Home
+  // without knowing `worktree` is refused, never left running in the main folder.
+  checkWorktree(worktreeOf({ worktree }), destination, project);
+  changes.worktree = worktree;
+  changes.terminalProject = storedProject(project, worktree !== null);
   const prompt = input.prompt ?? row.prompt;
   if (destination === "new" && trigger !== "issue" && !prompt.trim()) {
     throw new HTTPException(400, { message: "prompt is required" });
@@ -724,7 +880,7 @@ export async function update(
       changes.projectId = projectId;
     }
   } else if (input.config !== undefined) {
-    const fields = triggerFields(trigger, input.config, now);
+    const fields = triggerFields(trigger, input.config, now, parseConfig(row));
     changes.config = fields.config;
     if (trigger === "schedule") changes.nextRunAt = fields.nextRunAt;
   }
@@ -946,8 +1102,9 @@ export async function run(
         .where(eq(schema.automations.id, automation.id));
       return finish("failed", "the machine was removed; the automation is switched off", null);
     }
-    const online = await onlineMachineIds(env, automation.userId);
-    if (!online.has(automation.machineId)) {
+    const online = await onlineMachines(env, automation.userId);
+    const machine = online.get(automation.machineId);
+    if (!machine) {
       return finish("missed", "the machine was offline", null);
     }
     const prompt = request.prompt ?? automation.prompt;
@@ -965,6 +1122,16 @@ export async function run(
         ? finish("started", null, threadId)
         : finish("failed", bridgeError(res), threadId);
     }
+    const worktree = worktreeOf(automation);
+    if (worktree && !machine.features.includes(FEATURE_THREAD_WORKTREE)) {
+      // Fail closed: an older bridge would ignore the field and start the
+      // thread in the project's main folder, so it is never asked.
+      return finish("failed", WORKTREE_UNSUPPORTED, null);
+    }
+    const project = projectOf(automation);
+    if (worktree && !project) {
+      return finish("failed", "worktree needs an Atur Terminal project; nothing was started", null);
+    }
     const body: Record<string, unknown> = {
       agent: automation.agent,
       // Never full for runs that carry other people's text (checkAccess).
@@ -975,21 +1142,40 @@ export async function run(
       prompt,
     };
     if (automation.model) body.model = automation.model;
-    if (automation.terminalProject) body.project = automation.terminalProject;
+    if (project) body.project = project;
+    if (worktree) {
+      body.worktree = {
+        base_ref: worktree.base_ref,
+        from_origin: worktree.from_origin,
+        // Names the branch: atur-auto-<name>-<time>-<random>.
+        name: automation.name,
+      };
+    }
     const started = await startThread(env, db, {
       userId: automation.userId,
       machineId: automation.machineId,
       body,
       issue: request.issue ?? null,
       via,
+      path: worktree ? "/threads/worktree" : "/threads",
     });
-    return ok(started.res)
-      ? finish("started", null, started.threadId)
-      : finish("failed", bridgeError(started.res), null);
+    if (!ok(started.res)) return finish("failed", bridgeError(started.res), null);
+    return finish("started", worktree ? worktreeDetail(started.worktree) : null, started.threadId);
   } catch (err) {
     console.error(`automation ${automation.id} run failed:`, err);
     return finish("failed", err instanceof Error ? err.message : "run failed", null);
   }
+}
+
+export const WORKTREE_UNSUPPORTED =
+  "the bridge on this machine can't start threads in a new worktree (update atur-bridge to 0.5.0 or later and use the Atur Terminal backend); nothing was started";
+
+/** `worktree <branch> in <folder> from <base> (<sha7>)` for a run record. */
+export function worktreeDetail(w: Record<string, unknown> | null): string | null {
+  if (!w) return null;
+  const s = (v: unknown) => (typeof v === "string" ? v : "?");
+  const commit = typeof w.commit === "string" ? ` (${w.commit.slice(0, 7)})` : "";
+  return `worktree ${s(w.branch)} in ${s(w.directory)} from ${s(w.base)}${commit}`;
 }
 
 // ── Cron ──

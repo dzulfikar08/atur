@@ -70,6 +70,7 @@ const Req = {
   ReadActivity: 25,
   AcknowledgeActivity: 26,
   SyncSessionReferences: 21,
+  Git: 24,
   WriteInput: 29,
   AttachWithoutResize: 39,
   Agent: 48,
@@ -90,6 +91,11 @@ const AgentReq = {
   Blob: 10,
 } as const;
 
+/** `GitAction` variants this client sends. */
+const GitAct = { Worktree: 11 } as const;
+/** `GitReply` variants this client reads. */
+const GitRep = { Project: 5, WorktreeSetupFailed: 20 } as const;
+
 /** Reply variants this client reads. */
 export const Rep = {
   Sessions: 0,
@@ -105,6 +111,7 @@ export const Rep = {
   Attached: 13,
   HistoryPage: 14,
   SessionReferencesSynced: 21,
+  Git: 24,
   Activity: 25,
   InputWritten: 29,
   Agent: 42,
@@ -717,6 +724,22 @@ export const requests = {
         revision === null ? null : (x) => x.uint(revision),
       ]);
     }),
+  /**
+   * `Git { project: root, action: Worktree(WorktreeIntent { operation,
+   * action: Create { project, directory, branch, base: Some(base) }, options: None }) }`:
+   * a new branch from `base` checked out in `directory`, registered as worktree
+   * project `project` under `root`. No hooks run (options None).
+   */
+  gitWorktreeCreate: (id: number, root: string, create: WorktreeCreate) =>
+    request(id, (w) => {
+      w.variant(Req.Git, 1).array(2).bytes(uuidBytes(root));
+      w.variant(GitAct.Worktree, 1).array(2).bytes(uuidBytes(create.operation));
+      w.variant(0, 4)
+        .bytes(uuidBytes(create.project))
+        .bytes(utf8.encode(create.directory))
+        .str(create.branch)
+        .str(create.base);
+    }),
   agentListAgents: (id: number) => agent(id, AgentReq.ListAgents, []),
   agentStart: (id: number, start: StartThread) =>
     agent(id, AgentReq.Start, [
@@ -777,6 +800,18 @@ export const requests = {
 /** `ThreadLink` = `[label, title, url]`. */
 function writeLink(w: CborWriter, link: ThreadLinkWire): void {
   w.array(3).str(link.label).str(link.title).str(link.url);
+}
+
+/** `WorktreeAction::Create` with a new project id and a base. */
+export interface WorktreeCreate {
+  operation: string;
+  /** The new worktree project's id. */
+  project: string;
+  /** Absolute; must not exist yet. */
+  directory: string;
+  branch: string;
+  /** A ref or commit the server checks with `rev-parse --verify <base>^{commit}`. */
+  base: string;
 }
 
 /** `StartThread`; enum fields are their wire numbers (`AgentProvider`, `AgentAccess`). */
@@ -924,6 +959,22 @@ export interface ProjectInfo {
   home: boolean;
   /** `#rrggbb` */
   color: string;
+  /** The repository project a worktree project belongs to; absent for top-level ones. */
+  parent?: string | null;
+}
+
+/** `ProjectDescriptor` = `[id, home, directory, name, icon, logo, color, kind, parent_id]`. */
+function projectInfo(p: Cbor): ProjectInfo {
+  const f = arr(p, "project");
+  const parent = optional(f[8]);
+  return {
+    id: uuidText(f[0] as Cbor),
+    home: flag(f[1], "project home"),
+    directory: pathText(f[2] as Cbor, "project directory"),
+    name: str(f[3] as Cbor, "project name"),
+    color: str(f[6] as Cbor, "project color"),
+    parent: parent === null ? null : uuidText(parent),
+  };
 }
 
 export interface CatalogPage {
@@ -1249,6 +1300,8 @@ export type Reply =
   | { type: "attached"; attached: Attached }
   | { type: "history"; page: HistoryPage }
   | { type: "activity"; activity: ActivitySnapshot }
+  /** `GitReply::Project` / `WorktreeSetupFailed` (project set), any other Git reply (null). */
+  | { type: "git"; project: ProjectInfo | null; setupError: string | null }
   | { type: "error"; error: ProtocolError }
   | { type: "ok"; variant: number };
 
@@ -1262,16 +1315,7 @@ export function parseReply(body: Cbor): Reply {
       };
     case Rep.Catalog: {
       const page = arr(fields[0] as Cbor, "catalog page");
-      const projects = arr(page[3] as Cbor, "projects").map((p): ProjectInfo => {
-        const f = arr(p, "project");
-        return {
-          id: uuidText(f[0] as Cbor),
-          home: flag(f[1], "project home"),
-          directory: pathText(f[2] as Cbor, "project directory"),
-          name: str(f[3] as Cbor, "project name"),
-          color: str(f[6] as Cbor, "project color"),
-        };
-      });
+      const projects = arr(page[3] as Cbor, "projects").map(projectInfo);
       const next = optional(page[4]);
       return {
         type: "catalog",
@@ -1286,6 +1330,20 @@ export function parseReply(body: Cbor): Reply {
       return { type: "projectSessions", page: parseProjectSessions(fields[0] as Cbor) };
     case Rep.Agent:
       return { type: "agent", reply: parseAgentReply(fields[0] as Cbor) };
+    case Rep.Git: {
+      const git = variant(fields[0] as Cbor, "git reply");
+      if (git.index === GitRep.Project) {
+        return { type: "git", project: projectInfo(git.fields[0] as Cbor), setupError: null };
+      }
+      if (git.index === GitRep.WorktreeSetupFailed) {
+        return {
+          type: "git",
+          project: projectInfo(git.fields[0] as Cbor),
+          setupError: str(git.fields[1] as Cbor, "setup error"),
+        };
+      }
+      return { type: "git", project: null, setupError: null };
+    }
     case Rep.SessionCreated:
       return { type: "created", session: sessionInfo(fields[0] as Cbor) };
     case Rep.Attached: {

@@ -5,6 +5,7 @@ import type { Env } from "../lib/env";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import { requireSignedIn } from "../lib/signedIn";
+import { parseOr400 } from "../lib/validate";
 import * as automations from "../services/automations";
 
 // Automations (ATUR-12), see services/automations.ts.
@@ -25,12 +26,15 @@ async function json(c: { req: { json: () => Promise<unknown> } }): Promise<unkno
 
 automationRoutes.get("/", async (c) => {
   const db = getDb(c.env.DB);
-  return c.json({ automations: await automations.list(db, c.get("user").sub) });
+  return c.json({
+    automations: await automations.list(db, c.get("user").sub),
+    features: automations.FEATURES,
+  });
 });
 
 automationRoutes.post("/", async (c) => {
   requireSignedIn(c, "create automations");
-  const input = automations.createSchema.parse(await json(c));
+  const input = parseOr400(automations.createSchema, await json(c));
   const created = await automations.create(getDb(c.env.DB), c.get("user").sub, input);
   return c.json(created, 201);
 });
@@ -43,7 +47,7 @@ automationRoutes.get("/:id", async (c) => {
 });
 
 automationRoutes.patch("/:id", async (c) => {
-  const input = automations.updateSchema.parse(await json(c));
+  const input = parseOr400(automations.updateSchema, await json(c));
   if (!automations.onlyDisables(input)) requireSignedIn(c, "change automations");
   const db = getDb(c.env.DB);
   const automation = await automations.update(db, c.get("user").sub, c.req.param("id"), input);

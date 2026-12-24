@@ -214,7 +214,14 @@ describe("RelayConnector", () => {
   test("sends hello first, with the bearer token", async () => {
     makeConnector().start();
     const hello = await until(() => relay.frames[0]);
-    expect(hello).toEqual({ t: "hello", v: 1, hostname: "box", backend: "tmux", version: "9.9.9" });
+    expect(hello).toEqual({
+      t: "hello",
+      v: 1,
+      hostname: "box",
+      backend: "tmux",
+      version: "9.9.9",
+      features: [],
+    });
     expect(connector?.connected).toBe(true);
   });
 
