@@ -20,8 +20,9 @@
  * (the desktop app lists it under Existing Terminals).
  */
 import { existsSync, realpathSync, statSync } from "node:fs";
+
 import { readdir, readlink, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 import {
   InputError,
   PaneGoneError,
@@ -89,6 +90,16 @@ import {
   type U64,
 } from "./muxy-wire";
 import { SizeHolders, type GridSize, type SizeTiming } from "./sizer";
+import {
+  randomSuffix,
+  resolveBase,
+  runGit,
+  worktreeBranch,
+  worktreeDirectory,
+  type Git,
+  type WorktreeJson,
+  type WorktreeRequest,
+} from "./worktree-git";
 
 const SESSION_ID = /^[1-9][0-9]{0,19}$/;
 const MAC_APP_BINARY = "/Applications/Atur Terminal.app/Contents/MacOS/atur-term";
@@ -359,7 +370,38 @@ export interface MuxyOptions {
   env?: Record<string, string | undefined>;
   /** Phone-size timing (tests shorten it). */
   timing?: SizeTiming;
+  /** Runs git for worktree threads (tests fake it). */
+  git?: Git;
+  /** Worktree start deadlines in ms from the request (tests shorten them). */
+  worktreeTiming?: { fetchBy: number; createBy: number; startBy: number };
 }
+
+/**
+ * A worktree start's time, from when the bridge gets the request (the relay
+ * answers 504 at 14 s): the fetch must be done by 9 s, the worktree is not
+ * made after 10 s, and Agent Start gets what is left of 13 s.
+ */
+const WORKTREE_FETCH_BY_MS = 9_000;
+const WORKTREE_CREATE_BY_MS = 10_000;
+const WORKTREE_START_BY_MS = 13_000;
+/** Agent Start is not sent with less time than this left. */
+const MIN_AGENT_START_MS = 1_000;
+
+const isDirectory = (path: string): boolean => {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+const realOr = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
 
 type RefreshName = "sessions" | "catalog" | "activity";
 
@@ -380,6 +422,8 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
 
   private sessions = new Map<string, SessionInfo>();
   private projects: ProjectInfo[] = [];
+  private readonly git: Git;
+  private readonly worktreeTiming: { fetchBy: number; createBy: number; startBy: number };
   private agents = new Map<string, AgentActivity>();
   /** Unread `Completed` event ids by session; acknowledging them is what turns Done back to Idle. */
   private completions = new Map<string, string[]>();
@@ -421,6 +465,12 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
     this.env = child;
     this.socketEnv = env;
     this.timing = opts.timing;
+    this.git = opts.git ?? runGit;
+    this.worktreeTiming = opts.worktreeTiming ?? {
+      fetchBy: WORKTREE_FETCH_BY_MS,
+      createBy: WORKTREE_CREATE_BY_MS,
+      startBy: WORKTREE_START_BY_MS,
+    };
   }
 
   // ── Connection ──────────────────────────────────────────────────────────
@@ -1243,6 +1293,167 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
       title: titleOf(opts.prompt),
       state: "working",
       live: true,
+    };
+  }
+
+  /**
+   * A thread in a new Git worktree: the base commit (fetched first with
+   * `fromOrigin`), a branch and folder of its own, the worktree made and
+   * registered by the server (`Git(Worktree(Create))`, no hooks), then
+   * `Agent Start` there. Every failure throws before the thread starts, so it
+   * never runs in the project's own folder.
+   */
+  async startThreadInWorktree(
+    opts: StartThreadOptions & { project: string },
+    worktree: WorktreeRequest,
+    signal?: AbortSignal,
+  ): Promise<{ thread: ThreadSummaryJson; worktree: WorktreeJson }> {
+    const began = Date.now();
+    const tooLate = (by: number) => signal?.aborted === true || Date.now() > began + by;
+    const provider = PROVIDER_BY_AGENT[opts.agent];
+    if (provider === undefined) throw new InputError(`unknown agent: ${String(opts.agent)}`);
+    const access = ACCESS_NUMBERS[opts.access];
+    if (access === undefined) throw new InputError(`unknown access: ${String(opts.access)}`);
+    if (typeof opts.prompt !== "string" || opts.prompt.trim() === "") {
+      throw new InputError("prompt is required");
+    }
+    if (new TextEncoder().encode(opts.prompt).length > MAX_PROMPT_BYTES) {
+      throw new InputError("prompt is too long");
+    }
+    const conn = await this.threadConnection();
+    await this.refreshCatalog();
+    const place = this.projects.find((p) => p.id === opts.project);
+    if (!place) throw new InputError("unknown project");
+    // A worktree project's worktrees are made beside it, under its repository.
+    const root = place.parent ? this.projects.find((p) => p.id === place.parent) : place;
+    if (!root) throw new InputError("the worktree project's repository is gone");
+    if (root.home) throw new InputError("Home is not a Git project; name a project");
+    const timing = this.worktreeTiming;
+    const base = await resolveBase(this.git, root.directory, worktree, began + timing.fetchBy);
+    // A slow fetch leaves nothing behind: past this, no worktree is made.
+    if (tooLate(timing.createBy)) {
+      throw new Error(
+        "finding the base commit took too long; no worktree was made, nothing started",
+      );
+    }
+    // A project in a subfolder of its repository starts in the same subfolder of the worktree.
+    const top = await this.git(root.directory, ["rev-parse", "--show-toplevel"]);
+    const inRepo =
+      top.code === 0 ? relative(realOr(top.stdout.trim()), realOr(root.directory)) : "";
+    const subfolder = inRepo && !inRepo.startsWith("..") && !isAbsolute(inRepo) ? inRepo : "";
+
+    let created: ProjectInfo | null = null;
+    let branch = "";
+    for (let attempt = 0; attempt < 5 && !created; attempt++) {
+      branch = worktreeBranch(worktree.name, new Date(), randomSuffix());
+      const directory = worktreeDirectory(root.name, branch, this.socketEnv.HOME || undefined);
+      if (existsSync(directory)) continue;
+      const taken = await this.git(root.directory, [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/heads/${branch}`,
+      ]);
+      if (taken.code === 0) continue;
+      try {
+        const reply = await conn.request(
+          (rid) =>
+            requests.gitWorktreeCreate(rid, root.id, {
+              operation: randomUuid(),
+              project: randomUuid(),
+              directory,
+              branch,
+              base: base.commit,
+            }),
+          undefined,
+          Math.max(1_000, began + timing.startBy - MIN_AGENT_START_MS - Date.now()),
+        );
+        if (reply.type !== "git" || !reply.project) {
+          throw new Error("unexpected reply to Git Worktree Create; nothing started");
+        }
+        // Only the folder asked for, under this repository, and never the repository's own.
+        const got = realOr(reply.project.directory);
+        if (
+          got !== realOr(directory) ||
+          reply.project.parent !== root.id ||
+          got === realOr(root.directory)
+        ) {
+          throw new Error(
+            `Atur Terminal made the worktree somewhere else (${reply.project.directory}); nothing started`,
+          );
+        }
+        created = reply.project;
+      } catch (e) {
+        if (e instanceof MuxyServerError) {
+          throw new Error(`Atur Terminal could not make the worktree: ${e.message || "refused"}`);
+        }
+        throw e;
+      }
+    }
+    if (!created) throw new Error("no free branch name for the worktree after 5 tries");
+    const made: WorktreeJson = {
+      branch,
+      directory: created.directory,
+      project: created.id,
+      base: base.base,
+      commit: base.commit,
+    };
+    const startIn =
+      subfolder && isDirectory(join(created.directory, subfolder))
+        ? join(created.directory, subfolder)
+        : created.directory;
+    // The caller (the relay) gives up at 14 s: without enough time left, or
+    // once it has, the thread is not started, so a run recorded as failed never runs.
+    const left = began + timing.startBy - Date.now();
+    if (signal?.aborted || left < MIN_AGENT_START_MS) {
+      throw new Error(
+        `starting took too long; the thread was not started (the new worktree stays at ${made.directory})`,
+      );
+    }
+    let reply: AgentReply;
+    try {
+      const answer = await conn.request(
+        (rid) =>
+          requests.agentStart(rid, {
+            project: created.id,
+            operation: randomUuid(),
+            directory: startIn,
+            provider,
+            model: opts.model ?? null,
+            access,
+            resume: null,
+            prompt: opts.prompt,
+            link: opts.link ?? null,
+          }),
+        undefined,
+        left,
+      );
+      if (answer.type !== "agent") throw new Error("unexpected reply to Agent Start");
+      reply = answer.reply;
+    } catch (e) {
+      if (e instanceof Error && e.message === "atur-term request timed out") {
+        throw new Error(
+          `Atur Terminal did not confirm the start in time: the thread MAY HAVE STARTED in ${startIn}. Check the machine's threads before running it again`,
+        );
+      }
+      const why = e instanceof Error ? (this.threadError(e) as Error).message : String(e);
+      throw new Error(
+        `the thread did not start (${why}); the new worktree stays at ${made.directory}`,
+      );
+    }
+    if (reply.type !== "started") throw new Error("unexpected reply to Agent Start");
+    return {
+      thread: {
+        id: reply.session.id,
+        project: created.id,
+        projectName: created.name,
+        directory: reply.session.directory,
+        agent: opts.agent,
+        title: titleOf(opts.prompt),
+        state: "working",
+        live: true,
+      },
+      worktree: made,
     };
   }
 

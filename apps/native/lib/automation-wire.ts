@@ -15,6 +15,12 @@ export interface AutomationRun {
   created_at: number;
 }
 
+/** Each run in a new Git worktree; `base_ref` null = the repository's default branch. */
+export interface AutomationWorktree {
+  base_ref: string | null;
+  from_origin: boolean;
+}
+
 export interface Automation {
   id: string;
   name: string;
@@ -23,6 +29,9 @@ export interface Automation {
   config: Record<string, unknown>;
   machine: string;
   destination: "new" | "continue";
+  /** Atur Terminal project of new threads; null = Home. */
+  project: string | null;
+  worktree: AutomationWorktree | null;
   agent: string;
   access: string;
   prompt: string;
@@ -68,6 +77,10 @@ export function parseAutomation(v: unknown): Automation | null {
     config: isRecord(v.config) ? v.config : {},
     machine: str(v.machine) ?? "",
     destination: v.destination === "continue" ? "continue" : "new",
+    project: str(v.project),
+    worktree: isRecord(v.worktree)
+      ? { base_ref: str(v.worktree.base_ref), from_origin: v.worktree.from_origin === true }
+      : null,
     agent: str(v.agent) ?? "",
     access: str(v.access) ?? "ask",
     prompt: str(v.prompt) ?? "",
@@ -79,6 +92,56 @@ export function parseAutomation(v: unknown): Automation | null {
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+const MINUTE_MS = 60_000;
+/** The server's interval bounds: 5 minutes to 30 days, whole minutes. */
+export const MIN_INTERVAL_MINUTES = 5;
+export const MAX_INTERVAL_MINUTES = 30 * 24 * 60;
+
+/** "every 3 hours", "every 90 minutes", "every day" */
+export function describeEvery(ms: number): string {
+  const units: [string, number][] = [
+    ["day", 24 * 60 * MINUTE_MS],
+    ["hour", 60 * MINUTE_MS],
+    ["minute", MINUTE_MS],
+  ];
+  for (const [unit, size] of units) {
+    if (ms % size === 0) {
+      const n = ms / size;
+      return n === 1 ? `every ${unit}` : `every ${n} ${unit}s`;
+    }
+  }
+  return `every ${Math.round(ms / MINUTE_MS)} minutes`;
+}
+
+/** An interval edit: whole minutes in range, or null. The anchor is left out so the server keeps the phase. */
+export function intervalConfig(minutes: string): { kind: "interval"; every_ms: number } | null {
+  const n = Number(minutes.trim());
+  if (!Number.isInteger(n) || n < MIN_INTERVAL_MINUTES || n > MAX_INTERVAL_MINUTES) return null;
+  return { kind: "interval", every_ms: n * MINUTE_MS };
+}
+
+/** Same rule as the server: a branch, tag or commit; no leading dash or shell characters. */
+export function validBaseRef(ref: string): boolean {
+  return (
+    /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(ref) &&
+    !ref.includes("..") &&
+    !ref.includes("//") &&
+    !ref.endsWith("/") &&
+    !ref.endsWith(".") &&
+    !ref.endsWith(".lock")
+  );
+}
+
+/** "New worktree each run from origin/main" */
+export function describeWorktree(w: AutomationWorktree): string {
+  const from = w.base_ref
+    ? `${w.from_origin ? "origin/" : ""}${w.base_ref.replace(/^origin\//, "")}`
+    : w.from_origin
+      ? "origin's default branch"
+      : "the default branch";
+  return `New worktree each run from ${from}`;
+}
+
 /** "09:00 weekdays (Asia/Jakarta)", "Webhook: pull_request", … */
 export function describeTrigger(a: Automation): string {
   const c = a.config;
@@ -86,6 +149,10 @@ export function describeTrigger(a: Automation): string {
     if (c.kind === "once") {
       const at = num(c.at);
       return at ? `Once, ${new Date(at).toLocaleString()}` : "Once";
+    }
+    if (c.kind === "interval") {
+      const every = describeEvery(num(c.every_ms) ?? 0);
+      return every.charAt(0).toUpperCase() + every.slice(1);
     }
     const days = Array.isArray(c.days)
       ? c.days.filter((d): d is number => typeof d === "number")

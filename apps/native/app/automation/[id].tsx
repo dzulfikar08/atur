@@ -1,12 +1,34 @@
 import "@/unistyles";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import * as Clipboard from "expo-clipboard";
 import { router, Stack, useLocalSearchParams } from "expo-router";
 import { Alert, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 
-import { Button, ErrorNote, ListGroup, ListRow, Screen, SectionTitle, Text } from "@/components/ui";
-import { automationApi, describeRun, describeTrigger, RUN_LABEL } from "@/lib/automations";
+import {
+  Button,
+  ErrorNote,
+  Input,
+  ListGroup,
+  ListRow,
+  Screen,
+  SectionTitle,
+  Text,
+} from "@/components/ui";
+import {
+  automationApi,
+  describeEvery,
+  describeRun,
+  describeTrigger,
+  describeWorktree,
+  intervalConfig,
+  MAX_INTERVAL_MINUTES,
+  MIN_INTERVAL_MINUTES,
+  RUN_LABEL,
+  validBaseRef,
+  type Automation,
+} from "@/lib/automations";
 
 const AGENT_LABEL: Record<string, string> = {
   claude: "Claude",
@@ -14,6 +36,102 @@ const AGENT_LABEL: Record<string, string> = {
   antigravity: "Antigravity",
   zai: "Z.ai",
 };
+
+/**
+ * An interval's period and the worktree setting, edited in place. Only what
+ * changed is sent, so other settings (edited on the web) stay as they are.
+ */
+function Settings({ a, onSaved }: { a: Automation; onSaved: () => void }) {
+  const everyMs =
+    a.trigger === "schedule" && a.config.kind === "interval" ? a.config.every_ms : null;
+  const [minutes, setMinutes] = useState(
+    typeof everyMs === "number" ? String(everyMs / 60_000) : "",
+  );
+  const [worktree, setWorktree] = useState(a.worktree !== null);
+  const [baseRef, setBaseRef] = useState(a.worktree?.base_ref ?? "");
+  const [fromOrigin, setFromOrigin] = useState(a.worktree?.from_origin ?? true);
+  // A worktree needs a new thread in a project (Home holds none).
+  const canWorktree = a.destination === "new" && a.project !== null;
+  const interval = typeof everyMs === "number" ? intervalConfig(minutes) : null;
+  const refOk = baseRef.trim() === "" || validBaseRef(baseRef.trim());
+  const save = useMutation({
+    mutationFn: () =>
+      automationApi.update(a.id, {
+        ...(interval && interval.every_ms !== everyMs ? { config: interval } : {}),
+        ...(canWorktree
+          ? {
+              worktree: worktree
+                ? { base_ref: baseRef.trim() || null, from_origin: fromOrigin }
+                : null,
+            }
+          : {}),
+      }),
+    onSuccess: onSaved,
+  });
+  if (typeof everyMs !== "number" && !canWorktree) return null;
+  const ready = (typeof everyMs !== "number" || interval !== null) && (!worktree || refOk);
+
+  return (
+    <>
+      <SectionTitle title="Settings" />
+      <ErrorNote error={save.error} />
+      {typeof everyMs === "number" ? (
+        <Input
+          label="Every (minutes)"
+          keyboardType="number-pad"
+          value={minutes}
+          onChangeText={setMinutes}
+          labelRight={
+            <Text style={styles.muted}>
+              {interval
+                ? describeEvery(interval.every_ms)
+                : `${MIN_INTERVAL_MINUTES} to ${MAX_INTERVAL_MINUTES}`}
+            </Text>
+          }
+        />
+      ) : null}
+      {canWorktree ? (
+        <ListGroup>
+          <ListRow
+            icon="git-branch-outline"
+            title="New Git worktree each run"
+            subtitle="A branch and folder per run; if it can't be made, nothing starts"
+            toggle={{ value: worktree, onChange: setWorktree }}
+          />
+          {worktree ? (
+            <ListRow
+              icon="cloud-download-outline"
+              title="Fetch from origin first"
+              toggle={{ value: fromOrigin, onChange: setFromOrigin }}
+            />
+          ) : null}
+        </ListGroup>
+      ) : null}
+      {canWorktree && worktree ? (
+        <Input
+          label="Branch from"
+          placeholder="The repository's default branch"
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={baseRef}
+          onChangeText={setBaseRef}
+          labelRight={
+            refOk ? null : <Text style={styles.error}>Branch, tag or commit name only</Text>
+          }
+        />
+      ) : null}
+      <View style={styles.actions}>
+        <Button
+          label="Save settings"
+          icon="checkmark-outline"
+          disabled={!ready}
+          loading={save.isPending}
+          onPress={() => save.mutate()}
+        />
+      </View>
+    </>
+  );
+}
 
 /** One automation: switch it on or off, run it now, see its runs, delete it. */
 export default function AutomationScreen() {
@@ -83,6 +201,9 @@ export default function AutomationScreen() {
               }
               value={a.access}
             />
+            {a.worktree ? (
+              <ListRow icon="git-branch-outline" title={describeWorktree(a.worktree)} />
+            ) : null}
             {a.webhook_url ? (
               <ListRow
                 icon="copy-outline"
@@ -98,6 +219,7 @@ export default function AutomationScreen() {
               <Text style={styles.prompt}>{a.prompt}</Text>
             </>
           ) : null}
+          <Settings key={JSON.stringify([a.id, a.config, a.worktree])} a={a} onSaved={refresh} />
           {a.trigger !== "issue" ? (
             <View style={styles.actions}>
               <Button
@@ -159,5 +281,6 @@ export default function AutomationScreen() {
 const styles = StyleSheet.create((theme) => ({
   prompt: { color: theme.colors.foreground, fontSize: 14, lineHeight: 20 },
   muted: { color: theme.colors.mutedForeground, fontSize: 13 },
+  error: { color: theme.colors.destructive, fontSize: 13 },
   actions: { marginTop: theme.spacing.md },
 }));

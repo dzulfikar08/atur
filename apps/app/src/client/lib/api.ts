@@ -1089,7 +1089,14 @@ export interface PanesListResponse {
 export type AutomationTrigger = "schedule" | "webhook" | "issue";
 export type AutomationScheduleConfig =
   | { kind: "once"; at: number }
-  | { kind: "daily"; time: string; days: number[]; timezone: string };
+  | { kind: "daily"; time: string; days: number[]; timezone: string }
+  /** Every `every_ms` (whole minutes, 5 min to 30 days) from `anchor`; the server fills `anchor`. */
+  | { kind: "interval"; every_ms: number; anchor?: number };
+/** Each run in a new Git worktree; `base_ref` null = the repository's default branch. */
+export interface AutomationWorktree {
+  base_ref: string | null;
+  from_origin: boolean;
+}
 export interface AutomationWebhookConfig {
   events: string[];
   filters: { path: string; equals: string }[];
@@ -1121,6 +1128,7 @@ export interface Automation {
   destination: "new" | "continue";
   thread: string | null;
   project: string | null;
+  worktree: AutomationWorktree | null;
   agent: string;
   model: string | null;
   access: AgentThreadAccess;
@@ -1143,6 +1151,8 @@ export interface AutomationInput {
   destination: "new" | "continue";
   thread?: string | null;
   project?: string | null;
+  /** Absent = unchanged on edit; null = off. */
+  worktree?: AutomationWorktree | null;
   agent: string;
   access: AgentThreadAccess;
   prompt: string;

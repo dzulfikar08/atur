@@ -42,7 +42,7 @@ import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import type { BunFile, Server, ServerWebSocket } from "bun";
 import { AgentEventWatcher, agentEventsConfigFromEnv } from "./agent-events";
-import { DEFAULT_ATUR_URL, RelayConnector } from "./connect";
+import { DEFAULT_ATUR_URL, FEATURE_THREAD_WORKTREE, RelayConnector } from "./connect";
 import { PaneHub, type BridgeMeta } from "./hub";
 import { handleManage } from "./manage";
 import { ObserveHub } from "./observe";
@@ -377,6 +377,8 @@ const connector = CONNECT_TOKEN
       backend: backend.kind,
       version: BRIDGE_VERSION,
       hostname: hostname(),
+      // Atur Cloud starts a worktree run only on bridges that announce it.
+      features: backend.threads?.startThreadInWorktree ? [FEATURE_THREAD_WORKTREE] : [],
     })
   : null;
 connector?.start();

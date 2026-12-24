@@ -31,7 +31,13 @@ export interface HelloFrame {
   hostname: string;
   backend: RelayBackend;
   version: string;
+  /** What this bridge can do beyond the base protocol (empty for older bridges). */
+  features: string[];
 }
+
+/** Bridge feature: `POST /threads/worktree` starts a thread in a new Git worktree. */
+export const FEATURE_THREAD_WORKTREE = "thread-worktree";
+const FEATURE = /^[a-z][a-z0-9-]{0,31}$/;
 export interface ResFrame {
   t: "res";
   id: string;
@@ -110,6 +116,11 @@ export function parseBridgeFrame(raw: string): BridgeFrame | null {
         hostname: hostname.slice(0, 255),
         backend: backend as RelayBackend,
         version: version.slice(0, 64),
+        features: Array.isArray(value.features)
+          ? value.features
+              .filter((f): f is string => typeof f === "string" && FEATURE.test(f))
+              .slice(0, 32)
+          : [],
       };
     }
     case "res": {
@@ -226,6 +237,8 @@ export interface RelayOnlineMachine {
   hostname: string | null;
   backend: string | null;
   version: string | null;
+  /** The bridge's hello `features`; empty for bridges that send none. */
+  features: string[];
   connected_at: number;
 }
 

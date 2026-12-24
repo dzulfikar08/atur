@@ -253,6 +253,13 @@
       "when": 1796175772783,
       "tag": "0035_automations",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1798127804304,
+      "tag": "0036_automation_worktree",
+      "breakpoints": true
     }
   ]
 }

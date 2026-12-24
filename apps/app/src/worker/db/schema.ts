@@ -1711,6 +1711,9 @@ export const automations = sqliteTable(
     threadSession: text("thread_session"),
     // Atur Terminal project id (32 hex) for new threads; null = the machine's default.
     terminalProject: text("terminal_project"),
+    // New threads only: `{base_ref, from_origin}` JSON = each run in a new Git
+    // worktree of `terminal_project`; null = in the project's folder.
+    worktree: text("worktree"),
     agent: text("agent").notNull(),
     model: text("model"),
     access: text("access").notNull().default("ask"),

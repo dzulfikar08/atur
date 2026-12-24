@@ -401,6 +401,14 @@ class FakeMuxy {
     [];
   /** `[variant, fields]` of every Agent request. */
   agentRequests: Cbor[][] = [];
+  /** The `GitRequest` of every Git request (`[project, action]`). */
+  gitRequests: Cbor[][] = [];
+  /** A Git request is refused with this message when set. */
+  gitRefusal: string | null = null;
+  /** Agent Start answers after this long. */
+  agentStartDelayMs = 0;
+  /** Answers Worktree Create with this folder instead of the one asked for. */
+  gitDirectory: string | null = null;
   /** What `Blob` serves for the hash `a…a`. */
   image = new TextEncoder().encode("RIFF....WEBPVP8 data");
   detached: number[] = [];
@@ -553,6 +561,30 @@ class FakeMuxy {
     } else if (variant === 48) {
       this.agent(socket, w, ((fields[1] as Cbor[])[1] as Cbor[])[0] as Cbor[]);
       return;
+    } else if (variant === 24) {
+      const git = ((fields[1] as Cbor[])[1] as Cbor[])[0] as Cbor[];
+      this.gitRequests.push(git);
+      if (this.gitRefusal !== null) {
+        w.variant(9, 1).array(2).uint(7).str(this.gitRefusal);
+      } else {
+        // Worktree(Create): answered as the new worktree project.
+        const intent = ((git[1] as Cbor[])[1] as Cbor[])[0] as Cbor[];
+        const create = ((intent[1] as Cbor[])[1] as Cbor[]) ?? [];
+        w.variant(24, 1).variant(5, 1).array(9);
+        w.bytes(create[0] as Uint8Array)
+          .bool(false)
+          .bytes(
+            this.gitDirectory === null
+              ? (create[1] as Uint8Array)
+              : new TextEncoder().encode(this.gitDirectory),
+          );
+        w.str(create[2] as string)
+          .null()
+          .null()
+          .str("#e5484d")
+          .variant(0, 0);
+        w.bytes(git[0] as Uint8Array);
+      }
     } else {
       w.variant(8, 0); // Pong: nothing else is asked of this server
     }
@@ -563,7 +595,12 @@ class FakeMuxy {
   private agent(socket: { write(d: Uint8Array): number }, w: CborWriter, request: Cbor[]): void {
     const [variant, f] = request as [number, Cbor[]];
     this.agentRequests.push([variant, f]);
-    const reply = () => socket.write(encodeFrame(CONTROL, Kind.Reply, w.finish()));
+    const reply = () => {
+      const bytes = encodeFrame(CONTROL, Kind.Reply, w.finish()).slice();
+      if (variant === 1 && this.agentStartDelayMs > 0) {
+        setTimeout(() => socket.write(bytes), this.agentStartDelayMs);
+      } else socket.write(bytes);
+    };
     if (variant !== 0 && variant !== 1 && f[0] === 404) {
       w.variant(9, 1).array(2).uint(2).str("unknown session 404");
       reply();
@@ -1017,6 +1054,163 @@ describe("MuxyBackend agent threads over the protocol", () => {
     await expect(
       backend.startThread({ agent: "claude", access: "ask", prompt: "  " }),
     ).rejects.toThrow(InputError);
+  });
+
+  describe("start in a new worktree", () => {
+    const repoRoot = realpathSync(mkdtempSync(join(tmpdir(), "atur-wt-repo-")));
+    afterAll(() => rmSync(repoRoot, { recursive: true, force: true }));
+    const repo = join(repoRoot, "atur");
+    let main = "";
+
+    async function git(...args: string[]): Promise<string> {
+      const proc = Bun.spawn(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
+        cwd: repo,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = await new Response(proc.stdout).text();
+      if ((await proc.exited) !== 0) throw new Error(`git ${args.join(" ")} failed`);
+      return out.trim();
+    }
+
+    const origin = join(repoRoot, "origin.git");
+
+    beforeAll(async () => {
+      mkdirSync(join(repo, "sub"), { recursive: true });
+      await git("init", "--quiet", "--initial-branch=main");
+      writeFileSync(join(repo, "sub", "a.txt"), "a");
+      await git("add", "sub/a.txt");
+      await git("commit", "--quiet", "-m", "base");
+      main = await git("rev-parse", "HEAD");
+      await git("init", "--quiet", "--bare", "--initial-branch=main", origin);
+      await git("remote", "add", "origin", origin);
+      await git("push", "--quiet", "origin", "main");
+      // The checkout is elsewhere, with uncommitted work: a run must not start here.
+      await git("switch", "--quiet", "-c", "wip");
+      await git("commit", "--quiet", "--allow-empty", "-m", "wip");
+      writeFileSync(join(repo, "dirty.txt"), "uncommitted");
+    });
+
+    function worktreeSetup() {
+      const { server, backend } = setup();
+      server.projects[0] = { id: ATUR, name: "Atur", directory: repo };
+      return { server, backend };
+    }
+    const opts = { project: ATUR, agent: "claude" as const, access: "full" as const, prompt: "Go" };
+    const defaults = { baseRef: null, fromOrigin: false, name: "Nightly deps" };
+
+    test("makes the worktree from the default branch, then starts the thread there", async () => {
+      const { server, backend } = worktreeSetup();
+      const started = await backend.startThreadInWorktree(opts, defaults);
+      const { branch, directory, project } = started.worktree;
+      expect(branch).toMatch(/^atur-auto-nightly-deps-\d{8}-\d{4}-[0-9a-f]{4}$/);
+      expect(directory).toBe(join(server.dir, ".atur-terminal", "worktrees", "Atur", branch));
+      expect(started.worktree).toMatchObject({ base: "main", commit: main });
+      // Git { project: Atur, Worktree(Intent { op, Create { new id, dir, branch, Some(commit) } }) }
+      const [root, action] = server.gitRequests[0] as [Uint8Array, Cbor[]];
+      expect(Buffer.from(root).toString("hex")).toBe(ATUR);
+      expect(action[0]).toBe(11);
+      const intent = (action[1] as Cbor[])[0] as Cbor[];
+      expect(intent).toHaveLength(2);
+      const [variant, create] = intent[1] as [number, Cbor[]];
+      expect(variant).toBe(0);
+      expect(Buffer.from(create[0] as Uint8Array).toString("hex")).toBe(project);
+      expect(new TextDecoder().decode(create[1] as Uint8Array)).toBe(directory);
+      expect(create.slice(2)).toEqual([branch, main]);
+      // The thread starts in the worktree project and folder, never Atur's.
+      const [agentVariant, start] = server.agentRequests.at(-1) as [number, Cbor[]];
+      expect(agentVariant).toBe(1);
+      const f = start[0] as Cbor[];
+      expect(Buffer.from(f[0] as Uint8Array).toString("hex")).toBe(project);
+      expect(new TextDecoder().decode(f[2] as Uint8Array)).toBe(directory);
+      expect(started.thread).toMatchObject({ id: "77", project, directory, agent: "claude" });
+    });
+
+    test("8 from_origin runs at once on one repository all start, each in its own worktree", async () => {
+      const { server, backend } = worktreeSetup();
+      const started = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          backend.startThreadInWorktree(opts, { baseRef: "main", fromOrigin: true, name: "n" }),
+        ),
+      );
+      expect(new Set(started.map((s) => s.worktree.directory)).size).toBe(8);
+      expect(started.every((s) => s.worktree.commit === main)).toBe(true);
+      expect(started.every((s) => s.worktree.base === "origin/main")).toBe(true);
+      expect(server.agentRequests.filter(([v]) => v === 1)).toHaveLength(8);
+    });
+
+    test("a project in a subfolder starts in the same subfolder of the worktree", async () => {
+      const { server, backend } = worktreeSetup();
+      const SUB = "c".repeat(32);
+      server.projects.push({ id: SUB, name: "Sub", directory: join(repo, "sub") });
+      // The fake server makes no folder: then it starts at the worktree's root.
+      const plain = await backend.startThreadInWorktree({ ...opts, project: SUB }, defaults);
+      expect(plain.thread.directory).toBe(plain.worktree.directory);
+      // A wrong folder in the reply starts nothing.
+      mkdirSync(join(server.dir, "made", "sub"), { recursive: true });
+      server.gitDirectory = join(server.dir, "made");
+      await expect(
+        backend.startThreadInWorktree({ ...opts, project: SUB }, defaults),
+      ).rejects.toThrow(/somewhere else/);
+    });
+
+    test("fails closed: nothing starts when the worktree can't be made", async () => {
+      const { server, backend } = worktreeSetup();
+      server.gitRefusal = "Worktree directory already exists";
+      await expect(backend.startThreadInWorktree(opts, defaults)).rejects.toThrow(
+        /could not make the worktree: Worktree directory already exists/,
+      );
+      await expect(
+        backend.startThreadInWorktree(opts, { ...defaults, baseRef: "no-such-branch" }),
+      ).rejects.toThrow(InputError);
+      // A reply naming another folder (here: the repository itself) starts nothing.
+      server.gitRefusal = null;
+      server.gitDirectory = repo;
+      await expect(backend.startThreadInWorktree(opts, defaults)).rejects.toThrow(/somewhere else/);
+      server.gitDirectory = null;
+      server.gitRefusal = null;
+      const aborted = new AbortController();
+      aborted.abort();
+      await expect(backend.startThreadInWorktree(opts, defaults, aborted.signal)).rejects.toThrow(
+        /no worktree was made, nothing started/,
+      );
+      // Home holds no worktrees.
+      await expect(
+        backend.startThreadInWorktree({ ...opts, project: HOME }, defaults),
+      ).rejects.toThrow(/Home is not a Git project/);
+      expect(server.agentRequests.filter(([v]) => v === 1)).toEqual([]);
+    });
+
+    test("Agent Start gets only the time left, and a late one says it may have started", async () => {
+      const { server } = worktreeSetup();
+      const backend = new MuxyBackend({
+        env: { ATUR_TERM_DIR: server.dir, HOME: server.dir },
+        worktreeTiming: { fetchBy: 1_000, createBy: 1_200, startBy: 2_200 },
+      });
+      backends.push(backend);
+      server.agentStartDelayMs = 4_000;
+      const began = Date.now();
+      await expect(backend.startThreadInWorktree(opts, defaults)).rejects.toThrow(
+        /MAY HAVE STARTED/,
+      );
+      expect(Date.now() - began).toBeLessThan(3_000);
+    });
+
+    test("the route answers {thread, worktree}", async () => {
+      const { backend } = worktreeSetup();
+      const url = new URL("http://bridge/threads/worktree");
+      const res = await handleThreads(
+        new Request(url.href, {
+          method: "POST",
+          body: JSON.stringify({ ...opts, worktree: { base_ref: "main" } }),
+        }),
+        url,
+        backend,
+      );
+      expect(res?.status).toBe(201);
+      const body = (await res?.json()) as { worktree: { base: string; commit: string } };
+      expect(body.worktree).toMatchObject({ base: "main", commit: main });
+    });
   });
 
   test("history, prompt, interrupt and answer; an unknown thread is gone", async () => {

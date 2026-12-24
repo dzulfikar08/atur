@@ -5,6 +5,7 @@
  * learn which backend is underneath.
  */
 import type { GridSize } from "./sizer";
+import type { WorktreeJson, WorktreeRequest } from "./worktree-git";
 import type {
   AccessName,
   AgentName,
@@ -151,6 +152,17 @@ export interface ThreadSubscription {
 export interface ThreadBackend {
   listThreads(): Promise<ThreadListJson>;
   startThread(opts: StartThreadOptions): Promise<ThreadSummaryJson>;
+  /**
+   * Starts a thread in a new Git worktree of `opts.project` (or of the
+   * repository it is a worktree of). Fails rather than start anywhere else.
+   * `signal` aborts before the thread starts (the caller gave up). Absent on
+   * backends that can't: the bridge then does not announce `thread-worktree`.
+   */
+  startThreadInWorktree?(
+    opts: StartThreadOptions & { project: string },
+    worktree: WorktreeRequest,
+    signal?: AbortSignal,
+  ): Promise<{ thread: ThreadSummaryJson; worktree: WorktreeJson }>;
   threadHistory(id: string, before: number, max: number): Promise<ThreadPageJson>;
   promptThread(id: string, text: string): Promise<void>;
   interruptThread(id: string): Promise<void>;

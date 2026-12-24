@@ -67,6 +67,63 @@ describe("schedules", () => {
   });
 });
 
+describe("interval schedules", () => {
+  const H = 60 * 60 * 1000;
+  const anchor = Date.parse("2026-12-24T09:00:00Z");
+  const every3h = { kind: "interval" as const, every_ms: 3 * H, anchor };
+
+  it("runs on anchor + k periods, never before the anchor and without drift", () => {
+    expect(automations.nextRun(every3h, anchor - 5 * H)).toBe(anchor);
+    expect(automations.nextRun(every3h, anchor - 1)).toBe(anchor);
+    // Exactly on a slot: the next one.
+    expect(automations.nextRun(every3h, anchor)).toBe(anchor + 3 * H);
+    // A run that started late does not move later slots.
+    expect(automations.nextRun(every3h, anchor + 3 * H + 59_000)).toBe(anchor + 6 * H);
+  });
+
+  it("skips every missed period instead of catching up", () => {
+    // Three days of outage: one next slot, the first after now.
+    const now = anchor + 72 * H + 1;
+    expect(automations.nextRun(every3h, now)).toBe(anchor + 75 * H);
+  });
+
+  it("validates the period and base refs strictly", () => {
+    const parse = (config: unknown) =>
+      automations.createSchema.safeParse({
+        name: "x",
+        trigger: "schedule",
+        machine: "m",
+        agent: "claude",
+        prompt: "p",
+        config,
+      }).success;
+    expect(parse({ kind: "interval", every_ms: 5 * 60_000 })).toBe(true);
+    expect(parse({ kind: "interval", every_ms: 4 * 60_000 })).toBe(false);
+    expect(parse({ kind: "interval", every_ms: 5 * 60_000 + 1 })).toBe(false);
+    expect(parse({ kind: "interval", every_ms: 31 * 24 * H })).toBe(false);
+    for (const ok of ["main", "release/1.2", "v2.0.1", "a1b2c3d", "feature_x-y"]) {
+      expect(automations.validBaseRef(ok)).toBe(true);
+    }
+    for (const bad of [
+      "-c",
+      "--upload-pack=x",
+      "main..evil",
+      "a//b",
+      "main/",
+      "main.",
+      "x.lock",
+      "main;rm -rf ~",
+      "$(id)",
+      "main@{1}",
+      "a b",
+      "~1",
+      "",
+    ]) {
+      expect(automations.validBaseRef(bad)).toBe(false);
+    }
+  });
+});
+
 describe("webhook helpers", () => {
   it("checks GitHub signatures and filters", async () => {
     const body = new TextEncoder().encode('{"action":"opened"}');
@@ -110,6 +167,7 @@ describe.skipIf(!sqliteSupported)("automation routes and runs", () => {
     hostname: "h",
     backend: "atur-terminal",
     version: "0.5.0",
+    features: [] as string[],
     connected_at: 1,
   };
   const ctx = () =>
@@ -247,13 +305,11 @@ describe.skipIf(!sqliteSupported)("automation routes and runs", () => {
     user = "them";
     expect((await call(`/api/me/automations/${created.id}`)).status).toBe(404);
     expect((await send("DELETE", `/api/me/automations/${created.id}`)).status).toBe(404);
-    expect(
-      (
-        (await (await call("/api/me/automations")).json()) as {
-          automations: unknown[];
-        }
-      ).automations,
-    ).toEqual([]);
+    // …but still learns what this Worker supports.
+    expect(await (await call("/api/me/automations")).json()).toEqual({
+      automations: [],
+      features: ["interval", "worktree"],
+    });
   });
 
   it("runs a due schedule on the online machine and marks an offline one missed", async () => {
@@ -299,6 +355,207 @@ describe.skipIf(!sqliteSupported)("automation routes and runs", () => {
     await automations.runDueSchedules(env as Env, t.db, later + automations.LATE_LIMIT_MS + 1);
     expect(starts()).toHaveLength(1);
     expect((await runs()).filter((r) => r.status === "missed")).toHaveLength(2);
+  });
+
+  describe("interval schedules", () => {
+    const every = 30 * 60_000;
+    const interval = { kind: "interval", every_ms: every };
+
+    it("anchors a new interval a period after the next whole minute and keeps its phase on edits", async () => {
+      const before = Date.now();
+      const created = await createSchedule({ config: interval });
+      const config = created.config as { anchor: number; every_ms: number };
+      expect(config.anchor % 60_000).toBe(0);
+      expect(config.anchor).toBeGreaterThan(before + every - 1);
+      expect(config.anchor).toBeLessThanOrEqual(before + every + 60_000);
+      expect(created.next_run_at).toBe(config.anchor);
+      // A new period without an anchor keeps the anchor (the phase).
+      const res = await send("PATCH", `/api/me/automations/${created.id}`, {
+        config: { kind: "interval", every_ms: 60 * 60_000 },
+      });
+      expect(res.status).toBe(200);
+      const edited = ((await res.json()) as { automation: automations.AutomationWire }).automation;
+      expect((edited.config as { anchor: number }).anchor).toBe(config.anchor);
+      expect(edited.next_run_at).toBe(config.anchor);
+    });
+
+    it("runs each slot once and never bursts after an outage, a pause or a re-enable", async () => {
+      const created = await createSchedule({ config: interval });
+      const anchor = (created.config as { anchor: number }).anchor;
+      relay.online = { [mine.id]: online };
+      await automations.runDueSchedules(env as Env, t.db, anchor + 1000);
+      expect(starts()).toHaveLength(1);
+      expect((await row(created.id)).nextRunAt).toBe(anchor + every);
+      // Ten periods later (the cron was down): one `missed`, no catch-up runs.
+      const late = anchor + 10 * every + 1000;
+      await automations.runDueSchedules(env as Env, t.db, late);
+      await automations.runDueSchedules(env as Env, t.db, late + 1000);
+      expect(starts()).toHaveLength(1);
+      expect((await runs()).filter((r) => r.status === "missed")).toHaveLength(1);
+      expect((await row(created.id)).nextRunAt).toBe(anchor + 11 * every);
+      // Paused across many slots and switched on again: the next slot after now.
+      await send("PATCH", `/api/me/automations/${created.id}`, { enabled: false });
+      await send("PATCH", `/api/me/automations/${created.id}`, { enabled: true });
+      const next = (await row(created.id)).nextRunAt!;
+      expect(next).toBeGreaterThan(Date.now());
+      expect((next - anchor) % every).toBe(0);
+    });
+  });
+
+  describe("worktrees", () => {
+    const project = "a".repeat(32);
+    const worktreeOnline = { ...online, features: ["thread-worktree"] };
+    const wtStarts = () => relay.requests.filter((r) => r.req.path === "/threads/worktree");
+
+    beforeEach(() => {
+      relay.respond = (_machineId, req) =>
+        req.path === "/threads/worktree"
+          ? json(201, {
+              thread: { id: "43", title: "Run", directory: "/wt/x" },
+              worktree: {
+                branch: "atur-auto-nightly-20261224-0900-ab12",
+                directory: "/wt/x",
+                base: "origin/main",
+                commit: "0123456789abcdef",
+                project: "b".repeat(32),
+              },
+            })
+          : req.path === "/threads"
+            ? json(201, { thread: { id: "42", title: "Run", directory: "/srv/app" } })
+            : json(200, { ok: true });
+    });
+
+    it("stores, shows and normalises the setting; older clients leave it alone", async () => {
+      const created = await createSchedule({
+        project,
+        access: "full",
+        worktree: { base_ref: " main ", from_origin: true },
+      });
+      expect(created.worktree).toEqual({ base_ref: "main", from_origin: true });
+      // Rollback guard: the row holds `wt:<id>`, which the old Worker would send
+      // as `project` and every bridge refuses (it is not a 32-hex project id).
+      const raw = await row(created.id);
+      expect(raw.terminalProject).toBe(`wt:${project}`);
+      expect(/^[0-9a-f]{32}$/.test(raw.terminalProject!)).toBe(false);
+      // …and the prefix never leaks into replies.
+      expect(created.project).toBe(project);
+      const listed = (
+        (await (await call("/api/me/automations")).json()) as {
+          automations: automations.AutomationWire[];
+        }
+      ).automations;
+      expect(JSON.stringify(listed)).not.toContain("wt:");
+      expect((await createSchedule()).worktree).toBeNull();
+      const defaults = await createSchedule({ project, worktree: {} });
+      expect(defaults.worktree).toEqual({ base_ref: null, from_origin: false });
+      // An edit without `worktree` keeps it.
+      const kept = await send("PATCH", `/api/me/automations/${created.id}`, {
+        name: "Renamed",
+        prompt: "Other",
+        config: schedule.config,
+      });
+      expect(
+        ((await kept.json()) as { automation: automations.AutomationWire }).automation.worktree,
+      ).toEqual({ base_ref: "main", from_origin: true });
+      // Moving it where a worktree can't be is refused, not silently dropped.
+      for (const change of [
+        { destination: "continue", thread: `${mine.id}~12` },
+        { project: null },
+      ]) {
+        const res = await send("PATCH", `/api/me/automations/${created.id}`, change);
+        expect(res.status).toBe(400);
+      }
+      expect((await row(created.id)).worktree).not.toBeNull();
+      // An API key can't turn it off (the run would move to the main folder).
+      const keyed = await send(
+        "PATCH",
+        `/api/me/automations/${created.id}`,
+        { worktree: null },
+        { Authorization: "Bearer pk_live_test" },
+      );
+      expect(keyed.status).toBe(403);
+      // null turns it off.
+      const off = await send("PATCH", `/api/me/automations/${created.id}`, { worktree: null });
+      const offWire = ((await off.json()) as { automation: automations.AutomationWire }).automation;
+      expect(offWire.worktree).toBeNull();
+      expect(offWire.project).toBe(project);
+      // Off again: the plain id, which older Workers read as before.
+      expect((await row(created.id)).terminalProject).toBe(project);
+      // And on again through an edit that doesn't name the project.
+      await send("PATCH", `/api/me/automations/${created.id}`, { worktree: {} });
+      expect((await row(created.id)).terminalProject).toBe(`wt:${project}`);
+    });
+
+    it("refuses bad base refs, continue threads and Home", async () => {
+      for (const extra of [
+        { project, worktree: { base_ref: "--upload-pack=evil" } },
+        { project, worktree: { base_ref: "main;id" } },
+        { project, worktree: { from_origin: "yes" } },
+        { worktree: {} },
+        { worktree: {}, destination: "continue", thread: `${mine.id}~12` },
+      ]) {
+        const res = await send("POST", "/api/me/automations", {
+          ...schedule,
+          machine: mine.id,
+          ...extra,
+        });
+        expect(res.status).toBe(400);
+      }
+    });
+
+    it("fails closed on a bridge without the feature and starts nothing", async () => {
+      const created = await createSchedule({ project, worktree: { base_ref: "main" } });
+      relay.online = { [mine.id]: online };
+      const res = await send("POST", `/api/me/automations/${created.id}/run`);
+      const outcome = (await res.json()) as { run: automations.RunWire };
+      expect(outcome.run).toMatchObject({
+        status: "failed",
+        detail: automations.WORKTREE_UNSUPPORTED,
+      });
+      expect(relay.requests).toHaveLength(0);
+    });
+
+    it("fails closed when the bridge does not know the route", async () => {
+      relay.respond = (_m, req) =>
+        req.path === "/threads/worktree"
+          ? json(404, { error: "not found" })
+          : json(201, { thread: { id: "42" } });
+      const created = await createSchedule({ project, worktree: {} });
+      relay.online = { [mine.id]: worktreeOnline };
+      const outcome = (await (
+        await send("POST", `/api/me/automations/${created.id}/run`)
+      ).json()) as { run: automations.RunWire };
+      expect(outcome.run.status).toBe("failed");
+      expect(outcome.run.detail).toMatch(/bridge answered 404/);
+      expect(starts()).toHaveLength(0);
+    });
+
+    it("starts the run through /threads/worktree with the setting and records the worktree", async () => {
+      const created = await createSchedule({
+        name: "Nightly",
+        project,
+        access: "full",
+        worktree: { base_ref: "main", from_origin: true },
+      });
+      relay.online = { [mine.id]: worktreeOnline };
+      const outcome = (await (
+        await send("POST", `/api/me/automations/${created.id}/run`)
+      ).json()) as { run: automations.RunWire };
+      expect(starts()).toHaveLength(0);
+      expect(wtStarts()).toHaveLength(1);
+      expect(bodyOf(wtStarts()[0]!.req)).toEqual({
+        agent: "claude",
+        access: "full",
+        prompt: "Triage the inbox.",
+        project,
+        worktree: { base_ref: "main", from_origin: true, name: "Nightly" },
+      });
+      expect(outcome.run).toMatchObject({
+        status: "started",
+        thread: `${mine.id}~43`,
+        detail: "worktree atur-auto-nightly-20261224-0900-ab12 in /wt/x from origin/main (0123456)",
+      });
+    });
   });
 
   it("refuses full access off a schedule and a once schedule in the past", async () => {
