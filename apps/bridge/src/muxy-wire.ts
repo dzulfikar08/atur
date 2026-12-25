@@ -1,7 +1,7 @@
 /**
  * Muxy 2 wire protocol (protocol version 2), the part the bridge needs:
  * length-prefixed frames, a minimal CBOR codec, the request/reply shapes and
- * the postcard screen rows. Transcribed from `muxy-protocol` (tag v2.2.0,
+ * the postcard screen rows. Transcribed from `muxy-protocol` (tag v2.3.0,
  * MIT), whose `tests/fixtures/v2/*.bin` the unit tests replay.
  *
  * Frame: `u32 length` (everything after it) | `u16 version` | `u32 channel` |
@@ -89,7 +89,17 @@ const AgentReq = {
   FromTerminal: 8,
   SetLink: 9,
   Blob: 10,
+  ListThreads: 14,
+  Configure: 15,
+  Queued: 16,
+  AnswerQuestion: 18,
+  Rewind: 20,
+  GoOn: 25,
 } as const;
+
+/** `QueueAction` variants without a value (a derived enum: `[index, []]`). */
+export const QueueActionNumber = { remove: 1, send: 2 } as const;
+export type QueueActionName = keyof typeof QueueActionNumber;
 
 /** `GitAction` variants this client sends. */
 const GitAct = { Worktree: 11 } as const;
@@ -771,8 +781,82 @@ export const requests = {
       (x) => x.uint(before),
       (x) => x.uint(max),
     ]),
-  agentPrompt: (id: number, session: string, text: string) =>
-    agent(id, AgentReq.Prompt, [(x) => x.uint(sessionNumber(session)), (x) => x.str(text)]),
+  /**
+   * `Prompt { session, text, images, steer }`. Trailing defaults are left out as
+   * Muxy does, so a plain prompt is what servers before 2.3.0 read; `steer`
+   * sends it into the running turn instead of the queue.
+   */
+  agentPrompt: (id: number, session: string, text: string, steer = false) =>
+    agent(id, AgentReq.Prompt, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.str(text),
+      ...(steer ? [(x: CborWriter) => x.array(0), (x: CborWriter) => x.bool(true)] : []),
+    ]),
+  /** `ListThreads`: every thread of every project (servers from 2.3.0). */
+  agentListThreads: (id: number) => agent(id, AgentReq.ListThreads, []),
+  /** `AnswerQuestion { session, question, answers }`; `answers` null declines. */
+  agentAnswerQuestion: (
+    id: number,
+    session: string,
+    question: string,
+    answers: QuestionAnswerWire[] | null,
+  ) =>
+    agent(id, AgentReq.AnswerQuestion, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.str(question),
+      answers === null
+        ? null
+        : (x) => {
+            x.array(answers.length);
+            for (const a of answers) {
+              fields(x, null, [
+                (y) => {
+                  y.array(a.selected.length);
+                  for (const label of a.selected) y.str(label);
+                },
+                a.text === null ? null : (y) => y.str(a.text!),
+              ]);
+            }
+          },
+    ]),
+  /** `Configure { session, settings }`: the whole `ThreadSettings`, `plan` left out when off. */
+  agentConfigure: (id: number, session: string, settings: ThreadSettingsWire) =>
+    agent(id, AgentReq.Configure, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => {
+        x.array(settings.plan ? 5 : 4);
+        if (settings.model === null) x.null();
+        else x.str(settings.model);
+        if (settings.effort === null) x.null();
+        else x.str(settings.effort);
+        x.bool(settings.fast).uint(settings.access);
+        if (settings.plan) x.bool(true);
+      },
+    ]),
+  /** `Queued { session, id, action }` with a unit `QueueAction` (`[1, []]` remove, `[2, []]` send). */
+  agentQueued: (id: number, session: string, prompt: U64, action: QueueActionName) =>
+    agent(id, AgentReq.Queued, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.uint(prompt),
+      (x) => x.variant(QueueActionNumber[action], 0),
+    ]),
+  /** `Rewind { session, prompt, restore_files, text }`; trailing defaults left out. */
+  agentRewind: (
+    id: number,
+    session: string,
+    prompt: U64,
+    restoreFiles: boolean,
+    text: string | null,
+  ) =>
+    agent(id, AgentReq.Rewind, [
+      (x) => x.uint(sessionNumber(session)),
+      (x) => x.uint(prompt),
+      ...(restoreFiles || text !== null ? [(x: CborWriter) => x.bool(restoreFiles)] : []),
+      ...(text !== null ? [(x: CborWriter) => x.str(text)] : []),
+    ]),
+  /** `GoOn(session)`: lets held prompts and reports in again and resumes the queue. */
+  agentGoOn: (id: number, session: string) =>
+    agent(id, AgentReq.GoOn, [(x) => x.uint(sessionNumber(session))]),
   agentInterrupt: (id: number, session: string) =>
     agent(id, AgentReq.Interrupt, [(x) => x.uint(sessionNumber(session))]),
   agentAnswer: (id: number, session: string, approval: string, decision: number) =>
@@ -796,6 +880,21 @@ export const requests = {
       (x) => x.uint(offset),
     ]),
 };
+
+/** `QuestionAnswer` = `[selected, text?]`. */
+export interface QuestionAnswerWire {
+  selected: string[];
+  text: string | null;
+}
+
+/** `ThreadSettings` = `[model, effort, fast, access, plan]`; `access` is its `AgentAccess` number. */
+export interface ThreadSettingsWire {
+  model: string | null;
+  effort: string | null;
+  fast: boolean;
+  access: number;
+  plan: boolean;
+}
 
 /** `ThreadLink` = `[label, title, url]`. */
 function writeLink(w: CborWriter, link: ThreadLinkWire): void {
@@ -1104,6 +1203,39 @@ export interface AgentOption {
   provider: number;
   available: boolean;
   reason: string | null;
+  /** Field #3: the models to choose from, the default first; empty when absent. */
+  models: AgentModelWire[];
+  /** Field #5: its threads can run in plan mode. */
+  plan: boolean;
+  /** Field #6 (`AgentHistory`): rewinding to before a prompt, forking a turn. */
+  history: { rewind: boolean; fork: boolean };
+}
+
+/** `AgentModel` = `[id, label, efforts, default_effort, fast]`. */
+export interface AgentModelWire {
+  id: string;
+  label: string;
+  efforts: string[];
+  defaultEffort: string | null;
+  fast: boolean;
+}
+
+/** `ThreadListing` (`AgentReply::Threads`); fields from #6 on are absent from servers before them. */
+export interface ThreadListingWire {
+  session: string;
+  project: string;
+  provider: number;
+  title: string;
+  /** Unix milliseconds of its latest record; 0 when unknown. */
+  updated: number;
+  /** `AgentState` number. */
+  state: number;
+  /** Tasks its agent runs in the background. */
+  background: number;
+  /** The thread that delegated to it. */
+  parent: string | null;
+  /** `PullRequestBadge`: enum fields as their wire numbers. */
+  pullRequest: { number: number; state: number; checks: number | null } | null;
 }
 
 /** `ThreadRecord`; the event stays CBOR (see thread-json.ts). */
@@ -1134,6 +1266,16 @@ export interface ThreadInfoWire {
   terminal: string | null;
   /** Field #7: what the thread works on. */
   link: ThreadLinkWire | null;
+  /**
+   * Fields #8 on (Atur Terminal 2.3.0), kept as CBOR for thread-json.ts:
+   * #8 settings, #9 queue, #12 pending questions, #13 background, #15 held.
+   * Undefined when an older server's shorter array leaves them out.
+   */
+  settings?: Cbor;
+  queue?: Cbor;
+  pendingQuestions?: Cbor;
+  background?: Cbor;
+  held?: Cbor;
 }
 
 export interface ThreadOpenedWire {
@@ -1152,6 +1294,7 @@ export type AgentReply =
   | { type: "accepted" }
   /** A piece of an image: `bytes` from `offset` of `total`. */
   | { type: "blob"; offset: number; total: number; bytes: Uint8Array }
+  | { type: "threads"; threads: ThreadListingWire[] }
   /** A reply variant from a newer build. */
   | { type: "unknown"; index: number };
 
@@ -1193,6 +1336,77 @@ function parseThreadInfo(v: Cbor): ThreadInfoWire {
     pending: (f[5] === undefined ? [] : arr(f[5], "pending approvals")).map(parseApproval),
     terminal: optionalSession(f[6]),
     link: parseLink(f[7]),
+    settings: f[8],
+    queue: f[9],
+    pendingQuestions: f[12],
+    background: f[13],
+    held: f[15],
+  };
+}
+
+/** A field read leniently: a value a newer or broken server sent wrong reads as `fallback`. */
+function lenient<T>(read: () => T, fallback: T): T {
+  try {
+    return read();
+  } catch (e) {
+    if (e instanceof WireError) return fallback;
+    throw e;
+  }
+}
+
+function parseModel(v: Cbor): AgentModelWire {
+  const m = arr(v, "agent model");
+  return {
+    id: str(m[0] as Cbor, "model id"),
+    label: str(m[1] as Cbor, "model label"),
+    efforts: (m[2] === undefined ? [] : arr(m[2], "model efforts")).map((e) =>
+      str(e, "model effort"),
+    ),
+    defaultEffort: optionalText(m[3], "default effort"),
+    fast: m[4] === true,
+  };
+}
+
+function parseAgentOption(a: Cbor): AgentOption {
+  const o = arr(a, "agent option");
+  const history = lenient(() => (o[6] === undefined ? [] : arr(o[6], "agent history")), []);
+  return {
+    provider: openNumber(o[0], "provider"),
+    available: flag(o[1], "agent available"),
+    reason: optionalText(o[2], "agent reason"),
+    models: lenient(
+      () => (o[3] === undefined ? [] : arr(o[3], "agent models").map(parseModel)),
+      [],
+    ),
+    plan: o[5] === true,
+    history: { rewind: history[0] === true, fork: history[1] === true },
+  };
+}
+
+function parseListing(v: Cbor): ThreadListingWire {
+  const f = arr(v, "thread listing");
+  const parent = optional(f[7]);
+  const badge = lenient(() => {
+    const b = optional(f[8]);
+    if (b === null) return null;
+    const g = arr(b, "pull request badge");
+    const checks = optional(g[2]);
+    return {
+      number: Number(u64(g[0] as Cbor, "pull request number")),
+      state: openNumber(g[1], "pull request state"),
+      checks: checks === null ? null : openNumber(checks, "check state"),
+    };
+  }, null);
+  return {
+    session: sessionIdText(f[0] as Cbor),
+    project: uuidText(f[1] as Cbor),
+    provider: openNumber(f[2], "provider"),
+    title: str(f[3] as Cbor, "thread title"),
+    updated: Number(u64(f[4] as Cbor, "thread updated")),
+    state: openNumber(f[5], "agent state"),
+    background: f[6] === undefined ? 0 : Number(u64(f[6], "background")),
+    parent: parent === null ? null : sessionIdText(parent),
+    pullRequest: badge,
   };
 }
 
@@ -1217,17 +1431,7 @@ function parseAgentReply(v: Cbor): AgentReply {
   const { index, fields: f } = variant(v, "agent reply");
   switch (index) {
     case 0:
-      return {
-        type: "agents",
-        agents: arr(f[0] as Cbor, "agents").map((a) => {
-          const o = arr(a, "agent option");
-          return {
-            provider: openNumber(o[0], "provider"),
-            available: flag(o[1], "agent available"),
-            reason: optionalText(o[2], "agent reason"),
-          };
-        }),
-      };
+      return { type: "agents", agents: arr(f[0] as Cbor, "agents").map(parseAgentOption) };
     case 1:
       return { type: "started", session: sessionInfo(f[0] as Cbor) };
     case 2: {
@@ -1263,6 +1467,8 @@ function parseAgentReply(v: Cbor): AgentReply {
         bytes: bin(c[2] as Cbor, "blob bytes"),
       };
     }
+    case 8:
+      return { type: "threads", threads: arr(f[0] as Cbor, "threads").map(parseListing) };
     default:
       return { type: "unknown", index };
   }

@@ -12,6 +12,11 @@ const info: ThreadInfo = {
   pending: [],
   terminal: null,
   link: null,
+  settings: null,
+  queue: { prompts: [], paused: false },
+  pendingQuestions: [],
+  background: { count: 0, tasks: [] },
+  held: null,
 };
 
 function rec(seq: number, event: ThreadEvent): ThreadRecord {
@@ -140,5 +145,57 @@ describe("ThreadStreamSession", () => {
     expect(s.moreBefore).toBe(true);
     s.older({ records: [], moreBefore: true });
     expect(s.moreBefore).toBe(false);
+  });
+
+  test("questions and the queue come from `opened`, events update them, a page keeps them", () => {
+    const s = new ThreadStreamSession("t");
+    s.start();
+    s.connect();
+    const question = {
+      id: "q1",
+      questions: [{ header: "", text: "Which?", options: [], multiSelect: false, allowText: true }],
+    };
+    const queue = { prompts: [{ id: "7", text: "next", images: [] }], paused: false };
+    s.frame(
+      opened([rec(10, { kind: "prompt", text: "ask" })], {
+        info: { ...info, state: "blocked", pendingQuestions: [question], queue },
+        moreBefore: true,
+      }),
+    );
+    expect(s.transcript.questions).toEqual([question]);
+    expect(s.transcript.queue).toEqual(queue);
+    s.older({ records: [rec(4, { kind: "prompt", text: "earlier" })], moreBefore: false });
+    expect(s.transcript.questions).toEqual([question]);
+    expect(s.transcript.queue).toEqual(queue);
+    expect(s.transcript.state).toBe("blocked");
+    // Answered on the computer.
+    s.frame({
+      type: "records",
+      records: [
+        rec(11, { kind: "questionResolved", id: "q1", answered: true }),
+        rec(12, { kind: "queue", queue: { prompts: [], paused: false } }),
+      ],
+    });
+    expect(s.transcript.questions).toEqual([]);
+    expect(s.transcript.queue.prompts).toEqual([]);
+  });
+
+  test("a restart keeps a rewind's hidden records hidden", () => {
+    const s = new ThreadStreamSession("t");
+    s.start();
+    s.connect();
+    s.frame(
+      opened([
+        rec(1, { kind: "prompt", text: "one" }),
+        rec(2, { kind: "prompt", text: "two" }),
+        rec(3, { kind: "rewound", to: 2, files: false }),
+        rec(4, { kind: "textDelta", item: "a", text: "par" }),
+      ]),
+    );
+    expect(s.transcript.entries.map((e) => e.id)).toEqual(["1", "3", "4"]);
+    s.socketClosed();
+    s.connect();
+    s.frame(opened([rec(6, { kind: "text", item: "a", text: "partial" })], { restart: 4 }));
+    expect(s.transcript.entries.map((e) => e.id)).toEqual(["1", "3", "6"]);
   });
 });

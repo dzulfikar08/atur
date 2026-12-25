@@ -88,6 +88,11 @@ export interface DirectSession {
   /** True while this phone has it attached. */
   attached: boolean;
   agent: DirectAgent | null;
+  /**
+   * What the session is, when the core says ("terminal", "thread"). Absent from cores that don't:
+   * then an agent thread is told apart by its id (lib/direct/session-meta.ts `terminalSessions`).
+   */
+  kind?: string;
 }
 
 export interface AttachInfo {

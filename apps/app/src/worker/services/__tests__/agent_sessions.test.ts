@@ -428,6 +428,23 @@ describe.skipIf(!sqliteSupported)("agent sessions", () => {
       expect(row).toBeUndefined();
     });
 
+    it("a thread blocked on a question names the question (bridge 0.6.0)", async () => {
+      await linkThread();
+      const h = history(TURN);
+      await thread(
+        {
+          thread_id: "4242",
+          status: "blocked",
+          agent: "codex",
+          approval_title: null,
+          question_text: "Which database?",
+        },
+        h.get as never,
+      );
+      const posted = await comments(I1);
+      expect(posted[0]!.commentHtml).toContain("codex (thread 4242) needs you: Which database?");
+    });
+
     it("review: claims the turn, reads it before its end, comments and moves to Need Review once", async () => {
       await linkThread();
       await sessions.updateSettings(db, "ws-a", { on_done: "review" });

@@ -10,6 +10,7 @@ import type {
   AccessName,
   AgentName,
   DecisionName,
+  SettingsJson,
   ThreadInfoJson,
   ThreadLinkJson,
   ThreadListJson,
@@ -124,6 +125,15 @@ export interface StartThreadOptions {
   link?: ThreadLinkJson;
 }
 
+/** The user's answer to one question: the option labels chosen and the text typed. */
+export interface QuestionAnswer {
+  selected: string[];
+  text: string | null;
+}
+
+/** What to do with a queued prompt. */
+export type QueueAction = "remove" | "sendNow";
+
 export interface ThreadStreamHandlers {
   /** The thread's state and latest records; called once, before any `onRecords`. */
   onOpened(opened: ThreadOpenedJson): void;
@@ -164,7 +174,23 @@ export interface ThreadBackend {
     signal?: AbortSignal,
   ): Promise<{ thread: ThreadSummaryJson; worktree: WorktreeJson }>;
   threadHistory(id: string, before: number, max: number): Promise<ThreadPageJson>;
-  promptThread(id: string, text: string): Promise<void>;
+  /** `steer` sends it into the running turn; otherwise it waits in the thread's queue. */
+  promptThread(id: string, text: string, steer?: boolean): Promise<void>;
+  /** Answers a question the thread waits for: one answer per question in order; null declines. */
+  answerQuestion(id: string, question: string, answers: QuestionAnswer[] | null): Promise<void>;
+  /** Removes a queued prompt, or sends it now. `prompt` is its id (a decimal u64). */
+  changeQueued(id: string, prompt: string, action: QueueAction): Promise<void>;
+  /** Lets held prompts and reports from other threads in again (`GoOn`). */
+  resumeThread(id: string): Promise<void>;
+  /** Takes the conversation back to before the prompt record `prompt`; `text` is sent from there. */
+  rewindThread(
+    id: string,
+    prompt: number,
+    restoreFiles: boolean,
+    text: string | null,
+  ): Promise<void>;
+  /** Changes the thread's settings, merged over its current ones, from its next turn on. */
+  configureThread(id: string, change: Partial<SettingsJson>): Promise<void>;
   interruptThread(id: string): Promise<void>;
   answerThread(id: string, approval: string, decision: DecisionName): Promise<void>;
   /** Links the thread to an issue, or unlinks it with null. */

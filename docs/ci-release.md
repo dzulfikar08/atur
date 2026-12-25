@@ -2,10 +2,10 @@
 
 Store builds run on GitHub Actions, never on the laptop (no Gradle, Xcode or `expo prebuild` runs there). Two manual workflows, modelled on JoyoRogo's (`../joyorogo/docs/ci-release.md`):
 
-| Workflow              | Runs on         | Does                                                                                                                                                                                                                                                     |
-| --------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `release-android.yml` | `ubuntu-latest` | `scripts/build-native-aab.sh` (Play AAB), bundletool permission guard, artifacts + SHA-256, optional Play upload (`r0adkll/upload-google-play`). Play is the only Android channel (no sideload APK)                                                      |
-| `release-ios.yml`     | `macos-15`      | Rust core for the direct path (`modules/atur-direct/scripts/build-core.sh ios`, Rust 1.92.0), then `scripts/ios/mac-build.sh`: `expo prebuild`, pods, `xcodebuild archive` + export (Xcode `latest-stable`, 26+), IPA checks, optional TestFlight upload |
+| Workflow              | Runs on         | Does                                                                                                                                                                                                                                                      |
+| --------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `release-android.yml` | `ubuntu-latest` | `scripts/build-native-aab.sh` (Play AAB), bundletool permission guard, artifacts + SHA-256, optional Play upload (`r0adkll/upload-google-play`). Play is the only Android channel (no sideload APK)                                                       |
+| `release-ios.yml`     | `macos-15`      | Rust core for the direct path (`modules/atur-direct/scripts/build-core.sh ios`, Rust 1.100.1), then `scripts/ios/mac-build.sh`: `expo prebuild`, pods, `xcodebuild archive` + export (Xcode `latest-stable`, 26+), IPA checks, optional TestFlight upload |
 
 Both run only on `workflow_dispatch` (tag triggers are commented out at the top of each file) and are bound to the GitHub environment `release`. The existing `ci.yml` (lint, typecheck, tests) is separate and takes no secrets.
 

@@ -41,6 +41,15 @@ function parse(fixture: string) {
 }
 
 const UUID_1 = "00000000000000000000000000000001";
+/** What `infoJson` gives for the fields servers before 2.3.0 leave out. */
+const BEFORE_2_3 = {
+  settings: null,
+  queue: { prompts: [], paused: false },
+  pendingQuestions: [],
+  background: { count: 0, tasks: [] },
+  held: null,
+};
+const NO_HISTORY = { models: [], plan: false, history: { rewind: false, fork: false } };
 const UUID_2 = "00000000000000000000000000000002";
 
 describe("requests equal the frames Muxy encodes", () => {
@@ -388,8 +397,8 @@ describe("agent thread replies and pushes", () => {
       reply: {
         type: "agents",
         agents: [
-          { provider: 0, available: true, reason: null },
-          { provider: 12, available: false, reason: "No Z.ai token is set" },
+          { provider: 0, available: true, reason: null, ...NO_HISTORY },
+          { provider: 12, available: false, reason: "No Z.ai token is set", ...NO_HISTORY },
         ],
       },
     });
@@ -432,6 +441,7 @@ describe("agent thread replies and pushes", () => {
       ],
       terminal: null,
       link: null,
+      ...BEFORE_2_3,
     });
     expect(opened.records.map(recordJson)).toEqual([
       { seq: 1, time: 1796000000001, event: { kind: "prompt", text: "Fix the failing test" } },
@@ -589,6 +599,7 @@ describe("threads handed to a terminal (ATUR-10)", () => {
       pending: [],
       terminal: "9",
       link: null,
+      ...BEFORE_2_3,
     });
   });
 
@@ -718,5 +729,431 @@ describe("threads linked to an issue (ATUR-11)", () => {
     w.uint(1).uint(1).uint(1).uint(1);
     const records = parseThreadRecords(decodeCbor(w.finish()) as Cbor).map(recordJson);
     expect(records[0]?.event).toEqual({ kind: "unknown", index: 20 });
+  });
+});
+
+// Atur Terminal 2.3.0 fixtures (muxy-protocol tests/fixtures/v2, tag v2.3.0):
+// ThreadEvent 21-34, AgentRequest 14/15/16/18/20/25, Prompt's steer, the
+// longer ThreadInfo (#8 settings … #15 held), AgentOption's models and
+// ThreadListing. Session 1 throughout.
+describe("agent threads of Atur Terminal 2.3.0", () => {
+  const records = (fixture: string) => {
+    const message = parse(fixture);
+    expect(message.kind).toBe(Kind.ThreadRecords);
+    return parseThreadRecords((message.fields as Cbor[])[0] as Cbor).map(
+      (r) => recordJson(r).event,
+    );
+  };
+  const agentReply = (fixture: string) => {
+    const r = parseReply((parse(fixture).fields as Cbor[])[1] as Cbor);
+    if (r.type !== "agent") throw new Error(`got ${r.type}`);
+    return r.reply;
+  };
+  const opened = (fixture: string) => {
+    const r = agentReply(fixture);
+    if (r.type !== "opened") throw new Error(`got ${r.type}`);
+    return infoJson(r.opened.info);
+  };
+  const QUESTION = {
+    id: "q1",
+    item: "call-3",
+    questions: [
+      {
+        header: "Database",
+        text: "Which database should the service use?",
+        options: [
+          { label: "SQLite", description: "One file, no server" },
+          { label: "Postgres", description: "Needs a running server" },
+        ],
+        multiSelect: false,
+        allowText: true,
+      },
+      {
+        header: "Extras",
+        text: "Which extras do you want?",
+        options: [{ label: "Tests", description: "" }],
+        multiSelect: true,
+        allowText: false,
+      },
+    ],
+  };
+  const MAX_U64 = "18446744073709551615";
+
+  test("requests: list threads, configure, queued, answer question, rewind, go on", () => {
+    // request-32f97da409babd8d.bin: ListThreads is a unit variant, [14, []]
+    expect(hex(requests.agentListThreads(17))).toBe("1000000002000000000002821182183081820e80");
+    // request-b111cb766533cddf.bin (plan off: left out), request-918428e2529ab2f4.bin
+    const settings = {
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      fast: false,
+      access: 2,
+      plan: false,
+    };
+    expect(hex(requests.agentConfigure(13, "1", settings))).toBe(
+      "2b00000002000000000002820d82183081820f82018471636c617564652d736f6e6e65742d352d356468696768f402",
+    );
+    expect(hex(requests.agentConfigure(13, "1", { ...settings, plan: true }))).toBe(
+      "2c00000002000000000002820d82183081820f82018571636c617564652d736f6e6e65742d352d356468696768f402f5",
+    );
+    // A default model and effort are nulls between the fields.
+    const defaults = decodeCbor(
+      requests.agentConfigure(13, "1", { ...settings, model: null, effort: null }).subarray(11),
+    );
+    expect((defaults as Cbor[])[1]).toEqual([48, [[15, [1, [null, null, false, 2]]]]]);
+    // request-174ba56088ddbdca.bin is Queued with Edit, [16, [1, 3, [0, [text]]]]; the unit
+    // actions are derived-enum variants without a value: [1, []] Remove, [2, []] Send.
+    const queued = (action: "remove" | "send") =>
+      (decodeCbor(requests.agentQueued(14, "1", 3, action).subarray(11)) as Cbor[])[1];
+    expect(queued("remove")).toEqual([48, [[16, [1, 3, [1, []]]]]]);
+    expect(queued("send")).toEqual([48, [[16, [1, 3, [2, []]]]]]);
+    expect(hex(requests.agentQueued(14, "1", 3, "remove"))).toBe(
+      "1500000002000000000002820e821830818210830103820180",
+    );
+    const big = decodeCbor(requests.agentQueued(14, "1", BigInt(MAX_U64), "send").subarray(11));
+    expect((big as Cbor[])[1]).toEqual([48, [[16, [1, BigInt(MAX_U64), [2, []]]]]]);
+    // request-f762c06acf7ef3f4.bin, request-be74b96c545d0162.bin (decline: trailing None left out)
+    expect(
+      hex(
+        requests.agentAnswerQuestion(16, "1", "q1", [
+          { selected: ["SQLite"], text: null },
+          { selected: ["Tests"], text: "and docs" },
+        ]),
+      ),
+    ).toBe(
+      "2f00000002000000000002821082183081821283016271318281816653514c697465828165546573747368616e6420646f6373",
+    );
+    expect(hex(requests.agentAnswerQuestion(17, "1", "q1", null))).toBe(
+      "140000000200000000000282118218308182128201627131",
+    );
+    // request-0c6cd7a6bf750236.bin; without text or restore the defaults are left out.
+    expect(hex(requests.agentRewind(20, "1", 12, true, "Use a cookie instead"))).toBe(
+      "2800000002000000000002821482183081821484010cf574557365206120636f6f6b696520696e7374656164",
+    );
+    const rewind = (restore: boolean, text: string | null) =>
+      (decodeCbor(requests.agentRewind(20, "1", 12, restore, text).subarray(11)) as Cbor[])[1];
+    expect(rewind(false, null)).toEqual([48, [[20, [1, 12]]]]);
+    expect(rewind(true, null)).toEqual([48, [[20, [1, 12, true]]]]);
+    expect(rewind(false, "x")).toEqual([48, [[20, [1, 12, false, "x"]]]]);
+    // request-31027b1ec4acff3d.bin
+    expect(hex(requests.agentGoOn(35, "1"))).toBe("1300000002000000000002821823821830818218198101");
+  });
+
+  test("prompt: steer goes after an empty image list; a plain prompt stays as before", () => {
+    // request-c3132c25a5d21864.bin
+    expect(hex(requests.agentPrompt(5, "1", "Also update the docs", false))).toBe(
+      "26000000020000000000028205821830818204820174416c736f207570646174652074686520646f6373",
+    );
+    // request-48c31d71d1fbe725.bin has images and steer: [1, text, [[type, bytes]], true]
+    const steer = decodeCbor(
+      requests.agentPrompt(5, "1", "Also update the docs", true).subarray(11),
+    );
+    expect((steer as Cbor[])[1]).toEqual([48, [[4, [1, "Also update the docs", [], true]]]]);
+  });
+
+  test("records: configured, queue, commands (unknown), question asked and resolved", () => {
+    // thread_records-33c590f015933ec2.bin (before plan), thread_records-9df6797039d26d13.bin
+    const configured = {
+      kind: "configured",
+      settings: {
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        fast: false,
+        access: "full",
+        plan: false,
+      },
+    } as const;
+    expect(
+      records(
+        "310000000200010000001a81818318281b000001a229f1280082158471636c617564652d736f6e6e65742d352d356468696768f402",
+      ),
+    ).toEqual([configured]);
+    expect(
+      records(
+        "320000000200010000001a81818318281b000001a229f1280082158571636c617564652d736f6e6e65742d352d356468696768f402f4",
+      ),
+    ).toEqual([configured]);
+    // thread_records-2bae05b47363269e.bin
+    expect(
+      records(
+        "320000000200010000001a81818318291b000001a229f129f4821682818303745468656e207570646174652074686520646f637380f4",
+      ),
+    ).toEqual([
+      {
+        kind: "queue",
+        queue: { prompts: [{ id: "3", text: "Then update the docs", images: [] }], paused: false },
+      },
+    ]);
+    // thread_records-8284e6f40aa9f39a.bin
+    expect(
+      records(
+        "450000000200010000001a818183182a1b000001a229f12a58821781818366726576696577781a526576696577207468652063757272656e74206368616e676573675b666f6375735d",
+      ),
+    ).toEqual([{ kind: "unknown", index: 23 }]);
+    // thread_records-465f36620271d062.bin
+    expect(
+      records(
+        "c40000000200010000001a818183182b1b000001a229f12abc821818836271316663616c6c2d338285684461746162617365782657686963682064617461626173652073686f756c64207468652073657276696365207573653f82826653514c697465734f6e652066696c652c206e6f207365727665728268506f737467726573764e6565647320612072756e6e696e6720736572766572f4f58566457874726173781957686963682065787472617320646f20796f752077616e743f818265546573747360f5f4",
+      ),
+    ).toEqual([{ kind: "questionRequested", question: QUESTION }]);
+    // thread_records-380defa5ce6db8d6.bin
+    expect(records("1d0000000200010000001a818183182c1b000001a229f12b2082181982627131f5")).toEqual([
+      { kind: "questionResolved", id: "q1", answered: true },
+    ]);
+  });
+
+  test("records: plan, compacted, usage limit, checkpoint, rewound, background", () => {
+    // thread_records-240c9206a2b0b411.bin
+    expect(
+      records(
+        "4d0000000200010000001a818183182d1b000001a229f12b8482181a8265706c616e31782c2320506c616e0a0a312e20416464207468652073657474696e670a322e2053686f772074686520636172640a",
+      ),
+    ).toEqual([
+      {
+        kind: "planProposed",
+        item: "plan1",
+        text: "# Plan\n\n1. Add the setting\n2. Show the card\n",
+      },
+    ]);
+    // thread_records-5bdcb52ef573d7c6.bin
+    expect(
+      records("1f0000000200010000001a818183182e1b000001a229f12be882181b82f51a00028c58"),
+    ).toEqual([{ kind: "compacted", automatic: true, tokensBefore: 167000 }]);
+    // thread_records-85ebf9ea333dcfd6.bin
+    expect(
+      records("210000000200010000001a818183182f1b000001a229f12c4c82181c83f518641a6b0cf010"),
+    ).toEqual([{ kind: "usageLimit", reached: true, usedPercent: 100, resetsAt: 1796010000 }]);
+    // thread_records-d2620e91f7fdf4ff.bin
+    expect(records("1e0000000200010000001a81818318301b000001a229f12cb082181d84182cf5f5f4")).toEqual(
+      [{ kind: "checkpoint", prompt: 44, files: true, rewind: true, fork: false }],
+    );
+    // thread_records-a5f678dd5d6c0a07.bin (saved and not_restored are not passed on)
+    expect(
+      records(
+        "560000000200010000001a81818318311b000001a229f12d1482181e84182cf57832726566732f617475722f746872656164732f32612f6265666f72652d7265766572742d332d3137393630303030303133303081646c6f6773",
+      ),
+    ).toEqual([{ kind: "rewound", to: 44, files: true }]);
+    // thread_records-1467f3883e92b324.bin
+    expect(
+      records(
+        "410000000200010000001a81818318321b000001a229f12d7882181f820181836962717077613071313800781852756e207468652077686f6c652074657374207375697465",
+      ),
+    ).toEqual([
+      {
+        kind: "background",
+        background: {
+          count: 1,
+          tasks: [{ id: "bqpwa0q18", tool: "command", title: "Run the whole test suite" }],
+        },
+      },
+    ]);
+  });
+
+  test("records: delegated, report prompts, held, pull requests", () => {
+    // thread_records-61db71ce5dae8e1a.bin
+    expect(
+      records(
+        "6e0000000200010000001a81828318321b000001a229f12d78821820821bffffffffffffffff6a466c616b7920746573748318331b000001a229f12ddc8200847622466c616b792074657374222066696e69736865642e80f4820281831bffffffffffffffff6a466c616b79207465737401",
+      ),
+    ).toEqual([
+      { kind: "delegated", thread: { id: MAX_U64, title: "Flaky test" } },
+      {
+        kind: "prompt",
+        text: '"Flaky test" finished.',
+        from: { origin: "report", threads: [{ id: MAX_U64, title: "Flaky test" }] },
+      },
+    ]);
+    // thread_records-30c7981af0389528.bin
+    expect(records("1c0000000200010000001a81818318341b000001a229f12e4082182181820101")).toEqual([
+      { kind: "held", held: { reason: "turns", waiting: 1 } },
+    ]);
+    // thread_records-863fc5a593b5a4f3.bin
+    expect(
+      records(
+        "6c0000000200010000001a81828318461b000001a229f1303482182281818382746769746875622e636f6d2f61636d652f617475720c01f58318471b000001a229f1309882008473436865636b73206661696c65643a207465737480f482038183016c61636d652f6174757223313200",
+      ),
+    ).toEqual([
+      {
+        kind: "pullRequests",
+        pullRequests: [
+          {
+            repository: "github.com/acme/atur",
+            number: 12,
+            url: "https://github.com/acme/atur/pull/12",
+            source: "created",
+            watch: true,
+          },
+        ],
+      },
+      {
+        kind: "prompt",
+        text: "Checks failed: test",
+        from: { origin: "pullRequest", threads: [{ id: "1", title: "acme/atur#12" }] },
+      },
+    ]);
+  });
+
+  test("records: a prompt's images and steer; held cleared; unknown values stay neutral", () => {
+    const hash = "ab".repeat(32);
+    expect(
+      eventJson([
+        0,
+        [
+          "Look",
+          [
+            ["prompt-1", hash, 2048, 640, 480, 512],
+            ["x", "../bad", 1, 1, 1, 1],
+          ],
+          true,
+        ],
+      ]),
+    ).toEqual({
+      kind: "prompt",
+      text: "Look",
+      images: [{ hash, size: 2048, width: 640, height: 480, thumbnailSize: 512 }],
+      steer: true,
+    });
+    // No images, no steer, no source: the prompt as servers before 2.3.0 sent it.
+    expect(eventJson([0, ["Hi", [], false]])).toEqual({ kind: "prompt", text: "Hi" });
+    expect(eventJson([33, []])).toEqual({ kind: "held", held: null });
+    expect(eventJson([33, [[9, 0]]])).toEqual({
+      kind: "held",
+      held: { reason: "other", waiting: 0 },
+    });
+    expect(eventJson([21, [null, null, true, 7]])).toMatchObject({
+      settings: { model: null, effort: null, fast: true, access: "ask", plan: false },
+    });
+    expect(eventJson([34, [[[["github.com/a/b", 1], 9, false]]]])).toMatchObject({
+      pullRequests: [{ source: "other", watch: false }],
+    });
+    expect(eventJson([0, ["x", [], false, [7, [[2, "t", 0]]]]])).toMatchObject({
+      from: { origin: "other", threads: [{ id: "2", title: "t" }] },
+    });
+    // A broken value costs only its own event.
+    expect(eventJson([24, ["q1", null, "not questions"]])).toEqual({
+      kind: "unknown",
+      index: 24,
+    });
+    expect(eventJson([32, ["1", "t"]])).toEqual({ kind: "unknown", index: 32 });
+  });
+
+  test("opened: settings, queue, pending questions, background and held", () => {
+    // reply-a6bccebd6e91f52d.bin: questions and background, no settings
+    expect(
+      opened(
+        "0801000002000000000006821282182a8182028184018e006f5069636b206120646174616261736503f6f680f6f6f68280f480f681836271316663616c6c2d338285684461746162617365782657686963682064617461626173652073686f756c64207468652073657276696365207573653f82826653514c697465734f6e652066696c652c206e6f207365727665728268506f737467726573764e6565647320612072756e6e696e6720736572766572f4f58566457874726173781957686963682065787472617320646f20796f752077616e743f818265546573747360f5f4820181836962717077613071313800781852756e207468652077686f6c65207465737420737569746580f4",
+      ),
+    ).toEqual({
+      agent: "claude",
+      title: "Pick a database",
+      state: "blocked",
+      model: null,
+      agentSession: null,
+      pending: [],
+      terminal: null,
+      link: null,
+      settings: null,
+      queue: { prompts: [], paused: false },
+      pendingQuestions: [QUESTION],
+      background: {
+        count: 1,
+        tasks: [{ id: "bqpwa0q18", tool: "command", title: "Run the whole test suite" }],
+      },
+      held: null,
+    });
+    // reply-481c8aef7022ab03.bin: settings and a queued prompt
+    expect(
+      opened(
+        "6101000002000000000006820a82182a8182028184018e00781c4c696e6b206167656e74207468726561647320746f20697373756573026c303139612d73657373696f6ef680f68367415455522d3131781c4c696e6b206167656e74207468726561647320746f20697373756573783b68747470733a2f2f6170702e6469617475722e636f6d2f6a6f796f6469676974616d612f70726f6a656374732f617475722f6973737565732f31318571636c617564652d736f6e6e65742d352d356468696768f401f482818303745468656e207570646174652074686520646f637380f4818366726576696577781a526576696577207468652063757272656e74206368616e676573675b666f6375735d8378184e696768746c7920646570656e64656e637920636865636b687363686564756c65782b68747470733a2f2f6170702e6469617475722e636f6d2f73657474696e67732f6175746f6d6174696f6e738082008080f4",
+      ),
+    ).toMatchObject({
+      settings: {
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        fast: false,
+        access: "edits",
+        plan: false,
+      },
+      queue: { prompts: [{ id: "3", text: "Then update the docs", images: [] }], paused: false },
+      pendingQuestions: [],
+      background: { count: 0, tasks: [] },
+      held: null,
+    });
+    // reply-4f664e98247dcc10.bin: family (#14, not passed on) and held (#15)
+    expect(
+      opened(
+        "630000000200000000000682182282182a8182028184019000734d616b6520746865207465737473207061737302f6f680f6f6f68280f480f6808200808282016b52656c6561736520312e3281821bffffffffffffffff6a466c616b79207465737482000280f4",
+      ),
+    ).toMatchObject({ state: "working", held: { reason: "stopped", waiting: 2 } });
+  });
+
+  test("agents: models (the default first), plan mode and history", () => {
+    // reply-b567cde1b4f4468d.bin
+    expect(
+      agentReply(
+        "a900000002000000000006820182182a81820081828700f5f681856f636c617564652d6f7075732d352d356f436c61756465204f70757320352e3585636c6f77666d656469756d6468696768657868696768636d6178666d656469756df5818366726576696577781a526576696577207468652063757272656e74206368616e676573675b666f6375735df582f5f5870cf4744e6f205a2e616920746f6b656e206973207365748080f482f4f4",
+      ),
+    ).toEqual({
+      type: "agents",
+      agents: [
+        {
+          provider: 0,
+          available: true,
+          reason: null,
+          models: [
+            {
+              id: "claude-opus-5-5",
+              label: "Claude Opus 5.5",
+              efforts: ["low", "medium", "high", "xhigh", "max"],
+              defaultEffort: "medium",
+              fast: true,
+            },
+          ],
+          plan: true,
+          history: { rewind: true, fork: true },
+        },
+        {
+          provider: 12,
+          available: false,
+          reason: "No Z.ai token is set",
+          ...NO_HISTORY,
+        },
+      ],
+    });
+  });
+
+  test("list threads: background, parent and pull request badge; older listings are shorter", () => {
+    // reply-a7b285e96ffb98e0.bin
+    expect(
+      agentReply(
+        "9000000002000000000006821182182a81820881828701500123456789abcdef0123456789abcdef00782352656672616d652041747572205465726d696e616c2061732041747572204275696c641b000001a229f128000200891bffffffffffffffff500123456789abcdef0123456789abcdef0176526576696577204f70656e2050522055706461746573000102f6830c0002",
+      ),
+    ).toEqual({
+      type: "threads",
+      threads: [
+        {
+          session: "1",
+          project: "0123456789abcdef0123456789abcdef",
+          provider: 0,
+          title: "Reframe Atur Terminal as Atur Build",
+          updated: 1796000000000,
+          state: 2,
+          background: 0,
+          parent: null,
+          pullRequest: null,
+        },
+        {
+          session: MAX_U64,
+          project: "0123456789abcdef0123456789abcdef",
+          provider: 1,
+          title: "Review Open PR Updates",
+          updated: 0,
+          state: 1,
+          background: 2,
+          parent: null,
+          pullRequest: { number: 12, state: 0, checks: 2 },
+        },
+      ],
+    });
   });
 });

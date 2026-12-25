@@ -1,5 +1,7 @@
 import "@/unistyles";
+import { useQuery } from "@tanstack/react-query";
 import { router } from "expo-router";
+import { useMemo } from "react";
 import { Pressable, View } from "react-native";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 
@@ -10,9 +12,12 @@ import {
   directSessionDetail,
   directSessionTitle,
   openableSessions,
+  terminalSessions,
 } from "@/lib/direct/session-meta";
 import { directScreenAvailable } from "@/lib/direct/screen-route";
 import { useDirect } from "@/lib/direct/use-direct";
+import { useSession } from "@/lib/session";
+import { threadApi, threadSessionOf } from "@/lib/thread-api";
 import type { DirectSession } from "@/modules/atur-direct/src/types";
 
 function SessionRow({ session }: { session: DirectSession }) {
@@ -59,8 +64,9 @@ function SessionRow({ session }: { session: DirectSession }) {
  */
 export function DirectSessionsSection({ screenRow = false }: { screenRow?: boolean }) {
   const direct = useDirect();
+  const threadSessions = useThreadSessions(direct.state === "connected");
   if (direct.state !== "connected") return null;
-  const sessions = openableSessions(direct.sessions);
+  const sessions = terminalSessions(openableSessions(direct.sessions), threadSessions);
 
   return (
     <>
@@ -87,6 +93,25 @@ export function DirectSessionsSection({ screenRow = false }: { screenRow?: boole
         </ListGroup>
       )}
     </>
+  );
+}
+
+/**
+ * The bare session ids of the account's agent threads (the same list the Threads section polls),
+ * so the computer's thread sessions aren't listed as terminals. Empty when signed out.
+ */
+function useThreadSessions(enabled: boolean): ReadonlySet<string> {
+  const { status } = useSession();
+  const list = useQuery({
+    queryKey: ["threads"],
+    queryFn: threadApi.list,
+    enabled: enabled && status === "authed",
+    staleTime: 20_000,
+    retry: 1,
+  });
+  return useMemo(
+    () => new Set((list.data?.threads ?? []).map((thread) => threadSessionOf(thread.id))),
+    [list.data],
   );
 }
 

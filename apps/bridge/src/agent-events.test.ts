@@ -244,7 +244,22 @@ describe("AgentEventWatcher delivery", () => {
 });
 
 describe("thread events", () => {
-  const info = (pending: { id: string; title: string }[]) => ({
+  const question = (id: string, text: string) => ({
+    id,
+    questions: [
+      {
+        header: "Database",
+        text,
+        options: [{ label: "SQLite", description: "" }],
+        multiSelect: false,
+        allowText: true,
+      },
+    ],
+  });
+  const info = (
+    pending: { id: string; title: string }[],
+    pendingQuestions: ReturnType<typeof question>[] = [],
+  ) => ({
     agent: "codex" as const,
     title: "Fix the build",
     state: "blocked" as const,
@@ -253,6 +268,11 @@ describe("thread events", () => {
     pending: pending.map((p) => ({ ...p, tool: "command" as const, canAllowForSession: true })),
     terminal: null,
     link: null,
+    settings: null,
+    queue: { prompts: [], paused: false },
+    pendingQuestions,
+    background: { count: 0, tasks: [] },
+    held: null,
   });
 
   test("a blocked thread names its first pending approval; done carries none", async () => {
@@ -285,6 +305,81 @@ describe("thread events", () => {
       threadInfo: async () => info([]),
     } as unknown as import("./backend").ThreadBackend;
     expect(await threadEvent(answered, { ...t, status: "blocked" })).toBeNull();
+  });
+
+  test("a blocked thread with only a question waiting carries its text, no approval id", async () => {
+    const { threadEvent } = await import("./agent-events");
+    const long = `Which   database\nshould it use? ${"x".repeat(400)}`;
+    const threads = {
+      threadInfo: async () => info([], [question("q1", long), question("q2", "Later")]),
+    } as unknown as import("./backend").ThreadBackend;
+    const t = { pane_id: "20", agent: "thread", cwd: null, title: null, session_path: null };
+    const event = await threadEvent(threads, { ...t, status: "blocked" });
+    expect(event).toMatchObject({
+      type: "thread",
+      thread_id: "20",
+      status: "blocked",
+      approval_id: null,
+      approval_title: null,
+      question_id: "q1",
+    });
+    expect(event?.question_text?.startsWith("Which database should it use? xxx")).toBe(true);
+    expect([...(event?.question_text ?? "")]).toHaveLength(300);
+    expect(event?.question_text?.endsWith("…")).toBe(true);
+    // An approval waiting too comes first, and the event names no question.
+    const both = {
+      threadInfo: async () =>
+        info([{ id: "ap-1", title: "cargo test" }], [question("q1", "Which?")]),
+    } as unknown as import("./backend").ThreadBackend;
+    const first = await threadEvent(both, { ...t, status: "blocked" });
+    expect(first).toMatchObject({ approval_id: "ap-1" });
+    expect(first).not.toHaveProperty("question_id");
+    // Done events never name a question.
+    expect(await threadEvent(threads, { ...t, status: "done" })).not.toHaveProperty("question_id");
+  });
+
+  test("a thread that stays blocked pushes the next question once, as for approvals", async () => {
+    const { AgentEventWatcher } = await import("./agent-events");
+    const sent: { approval_id: string | null; question_id?: string | null }[] = [];
+    let state: "working" | "blocked" = "working";
+    let revision = "1";
+    let current = info([], [question("q1", "Which database?")]);
+    const backend = {
+      pollPanes: async () => [],
+      threads: {
+        pollThreads: async () => ({ revision, threads: [{ id: "20", state }] }),
+        threadInfo: async () => current,
+      },
+    } as unknown as import("./backend").PaneBackend;
+    const watcher = new AgentEventWatcher(null, backend, {
+      pollMs: 10,
+      settleMs: 0,
+      relay: { sendEvent: (e) => (sent.push(e as (typeof sent)[number]), true) },
+    });
+    const until = async (f: () => boolean) => {
+      const end = Date.now() + 2_000;
+      while (!f() && Date.now() < end) await Bun.sleep(10);
+    };
+    try {
+      watcher.start();
+      await Bun.sleep(50);
+      state = "blocked";
+      revision = "2";
+      await until(() => sent.length >= 1);
+      // q1 answered, an approval now waits: pushed once.
+      current = info([{ id: "ap-1", title: "cargo test" }]);
+      revision = "3";
+      await until(() => sent.length >= 2);
+      // The approval answered, q2 waits.
+      current = info([], [question("q2", "Which port?")]);
+      revision = "4";
+      await until(() => sent.length >= 3);
+      revision = "5";
+      await Bun.sleep(80);
+    } finally {
+      watcher.stop();
+    }
+    expect(sent.map((e) => e.question_id ?? e.approval_id)).toEqual(["q1", "ap-1", "q2"]);
   });
 
   test("done names the finished turn's last record, not a newer prompt's", async () => {

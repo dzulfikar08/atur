@@ -28,6 +28,11 @@ function stub(overrides: Partial<ThreadBackend> = {}) {
     interruptThread: record("interrupt"),
     answerThread: record("answer"),
     setThreadLink: record("link"),
+    answerQuestion: record("question"),
+    changeQueued: record("queue"),
+    resumeThread: record("resume"),
+    rewindThread: record("rewind"),
+    configureThread: record("settings"),
     threadImage: async (...args: unknown[]) => {
       calls.push(["image", ...args]);
       return new TextEncoder().encode("RIFFwebp");
@@ -195,7 +200,7 @@ describe("thread routes", () => {
     });
     await call(backend, "/threads/5/answer", post({ approval: "a1", decision: "allowSession" }));
     expect(calls).toEqual([
-      ["prompt", "5", "go"],
+      ["prompt", "5", "go", false],
       ["interrupt", "5"],
       ["answer", "5", "a1", "allowSession"],
     ]);
@@ -205,6 +210,161 @@ describe("thread routes", () => {
     ).toMatchObject({ status: 400 });
     expect(await call(backend, "/threads/5/prompt", post({}))).toMatchObject({ status: 400 });
     expect(calls).toHaveLength(3);
+  });
+
+  test("prompt steers into the running turn only when asked", async () => {
+    const { backend, calls } = stub();
+    await call(backend, "/threads/5/prompt", post({ text: "now", steer: true }));
+    await call(backend, "/threads/5/prompt", post({ text: "later", steer: false }));
+    expect(
+      await call(backend, "/threads/5/prompt", post({ text: "x", steer: "yes" })),
+    ).toMatchObject({ status: 400 });
+    expect(calls).toEqual([
+      ["prompt", "5", "now", true],
+      ["prompt", "5", "later", false],
+    ]);
+  });
+
+  test("question: answers in order, null declines; malformed answers stay here", async () => {
+    const { backend, calls } = stub();
+    const answers = [
+      { selected: ["SQLite"] },
+      { selected: ["Tests"], text: "and docs" },
+      { text: "8080" },
+    ];
+    expect(await call(backend, "/threads/5/question", post({ question: "q1", answers }))).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    await call(backend, "/threads/5/question", post({ question: "q1", answers: null }));
+    expect(calls).toEqual([
+      [
+        "question",
+        "5",
+        "q1",
+        [
+          { selected: ["SQLite"], text: null },
+          { selected: ["Tests"], text: "and docs" },
+          { selected: [], text: "8080" },
+        ],
+      ],
+      ["question", "5", "q1", null],
+    ]);
+    for (const bad of [
+      { question: "q1" },
+      { answers: null },
+      { question: "", answers: null },
+      { question: "q1", answers: [] },
+      { question: "q1", answers: [{ selected: [] }] },
+      { question: "q1", answers: [{ text: "   " }] },
+      { question: "q1", answers: [{ selected: "SQLite" }] },
+      { question: "q1", answers: [{ selected: [5] }] },
+      { question: "q1", answers: [{ selected: ["a"], text: 5 }] },
+      { question: "q1", answers: Array.from({ length: 17 }, () => ({ selected: ["a"] })) },
+      { question: "q1", answers: [{ text: "é".repeat(4097) }] },
+    ]) {
+      expect(await call(backend, "/threads/5/question", post(bad))).toMatchObject({ status: 400 });
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  test("queue: remove or send now by the prompt's id string", async () => {
+    const { backend, calls } = stub();
+    await call(backend, "/threads/5/queue", post({ id: "3", action: "remove" }));
+    await call(
+      backend,
+      "/threads/5/queue",
+      post({ id: "18446744073709551615", action: "sendNow" }),
+    );
+    expect(calls).toEqual([
+      ["queue", "5", "3", "remove"],
+      ["queue", "5", "18446744073709551615", "sendNow"],
+    ]);
+    for (const bad of [
+      { id: 3, action: "remove" },
+      { id: "x", action: "remove" },
+      { id: "3", action: "edit" },
+      { id: "3" },
+    ]) {
+      expect(await call(backend, "/threads/5/queue", post(bad))).toMatchObject({ status: 400 });
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  test("resume and rewind", async () => {
+    const { backend, calls } = stub();
+    expect(await call(backend, "/threads/5/resume", post({}))).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    await call(backend, "/threads/5/resume", { method: "POST" });
+    await call(backend, "/threads/5/rewind", post({ prompt: 12 }));
+    await call(
+      backend,
+      "/threads/5/rewind",
+      post({ prompt: 12, restore_files: true, text: "Use a cookie instead" }),
+    );
+    expect(calls).toEqual([
+      ["resume", "5"],
+      ["resume", "5"],
+      ["rewind", "5", 12, false, null],
+      ["rewind", "5", 12, true, "Use a cookie instead"],
+    ]);
+    for (const bad of [
+      {},
+      { prompt: 0 },
+      { prompt: "12" },
+      { prompt: 1.5 },
+      { prompt: 12, restore_files: "yes" },
+      { prompt: 12, text: "  " },
+    ]) {
+      expect(await call(backend, "/threads/5/rewind", post(bad))).toMatchObject({ status: 400 });
+    }
+    expect(calls).toHaveLength(4);
+  });
+
+  test("settings: only the keys given go to the backend, checked first", async () => {
+    const { backend, calls } = stub();
+    await call(backend, "/threads/5/settings", post({ plan: false }));
+    await call(
+      backend,
+      "/threads/5/settings",
+      post({ model: "claude-opus-5-5", effort: null, fast: true, access: "edits" }),
+    );
+    expect(calls).toEqual([
+      ["settings", "5", { plan: false }],
+      ["settings", "5", { model: "claude-opus-5-5", effort: null, fast: true, access: "edits" }],
+    ]);
+    for (const bad of [
+      {},
+      { model: "--dangerously-skip-permissions" },
+      { model: "a b" },
+      { model: "" },
+      { effort: 5 },
+      { fast: "true" },
+      { access: "all" },
+      { plan: 1 },
+    ]) {
+      expect(await call(backend, "/threads/5/settings", post(bad))).toMatchObject({ status: 400 });
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  test("an Atur Terminal too old for a request answers 501 with its message", async () => {
+    const { ThreadsUnsupportedError } = await import("./backend");
+    const { backend } = stub({
+      resumeThread: async () => {
+        throw new ThreadsUnsupportedError(
+          "Atur Terminal 2.2.0 can't do this yet: update Atur Terminal on your computer",
+        );
+      },
+    });
+    expect(await call(backend, "/threads/5/resume", post({}))).toEqual({
+      status: 501,
+      body: {
+        error: "Atur Terminal 2.2.0 can't do this yet: update Atur Terminal on your computer",
+      },
+    });
   });
 
   test("start passes a link on; a bad link is refused before the backend", async () => {
@@ -311,6 +471,11 @@ describe("ThreadHub", () => {
             pending: [],
             terminal: null,
             link: null,
+            settings: null,
+            queue: { prompts: [], paused: false },
+            pendingQuestions: [],
+            background: { count: 0, tasks: [] },
+            held: null,
           },
           records: [],
           moreBefore: false,

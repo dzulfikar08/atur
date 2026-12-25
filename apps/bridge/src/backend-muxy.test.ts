@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InputError, PaneGoneError } from "./backend";
+import { InputError, PaneGoneError, ThreadsUnsupportedError } from "./backend";
 import { ThreadHub, handleThreads, threadSocketData } from "./threads";
 import {
   MAX_IMAGE_BYTES,
@@ -415,6 +415,19 @@ class FakeMuxy {
   acks: Array<[number, number]> = [];
   /** Records pushed on a thread channel right after its Open reply. */
   pushAfterOpen: Uint8Array[] = [];
+  /** Agent request variants refused as unsupported, as a server before them does. */
+  unsupportedAgent = new Set<number>();
+  /** ListThreads' threads (servers from 2.3.0); null answers Accepted, as for any request. */
+  listings: Array<{
+    session: string;
+    background: number;
+    parent: string | null;
+    badge: [number, number, number | null] | null;
+  }> | null = null;
+  /** ThreadInfo #8 an Open reply carries; null = a server before 2.3.0 (6 fields). */
+  threadSettings: [string | null, string | null, boolean, number, boolean] | null = null;
+  /** AgentOption #3 models of the first agent (claude). */
+  claudeModels: Array<[string, string]> = [];
   private nextChannel = 40;
   agents: Array<{ session: string; provider: number; state: number }> = [];
   /** Unread indicator events; `kind` 1 is a completion. */
@@ -606,6 +619,11 @@ class FakeMuxy {
       reply();
       return;
     }
+    if (this.unsupportedAgent.has(variant)) {
+      w.variant(9, 1).array(2).uint(13).str("unsupported request");
+      reply();
+      return;
+    }
     if (variant === 10 && f[1] !== "a".repeat(64)) {
       w.variant(9, 1).array(2).uint(8).str("no such image");
       reply();
@@ -614,7 +632,13 @@ class FakeMuxy {
     w.variant(42, 1);
     if (variant === 0) {
       w.variant(0, 1).array(3);
-      w.array(2).uint(0).bool(true);
+      if (this.claudeModels.length > 0) {
+        w.array(6).uint(0).bool(true).null().array(this.claudeModels.length);
+        for (const [id, label] of this.claudeModels) {
+          w.array(5).str(id).str(label).array(1).str("high").str("high").bool(false);
+        }
+        w.array(0).bool(true);
+      } else w.array(2).uint(0).bool(true);
       w.array(3).uint(1).bool(false).str("codex is not installed");
       w.array(2).uint(5).bool(true);
     } else if (variant === 1) {
@@ -629,8 +653,22 @@ class FakeMuxy {
       w.variant(2, 1)
         .array(f[2] === undefined ? 4 : 5)
         .uint(channel);
-      w.array(6).uint(0).str("Fix it").uint(3).str("sess-1").null();
+      w.array(this.threadSettings ? 9 : 6)
+        .uint(0)
+        .str("Fix it")
+        .uint(3)
+        .str("sess-1")
+        .null();
       w.array(1).array(5).str("ap-1").uint(0).str("rm -rf build").null().bool(true);
+      if (this.threadSettings) {
+        const [model, effort, fast, access, plan] = this.threadSettings;
+        w.null().null().array(5);
+        if (model === null) w.null();
+        else w.str(model);
+        if (effort === null) w.null();
+        else w.str(effort);
+        w.bool(fast).uint(access).bool(plan);
+      }
       w.array(1).array(3).uint(1).uint(1000).array(2).uint(0).array(1).str("Fix it");
       w.bool(true);
       if (f[2] !== undefined) w.uint(1);
@@ -647,6 +685,24 @@ class FakeMuxy {
       const offset = Number(f[3]);
       const piece = this.image.slice(offset, offset + 4);
       w.variant(5, 1).array(3).uint(offset).uint(this.image.length).bytes(piece);
+    } else if (variant === 14 && this.listings) {
+      w.variant(8, 1).array(this.listings.length);
+      for (const l of this.listings) {
+        w.array(9)
+          .uint(BigInt(l.session))
+          .bytes(uuidBytes("a".repeat(32)))
+          .uint(0)
+          .str("t");
+        w.uint(0).uint(1).uint(l.background);
+        if (l.parent === null) w.null();
+        else w.uint(BigInt(l.parent));
+        if (l.badge === null) w.null();
+        else {
+          w.array(3).uint(l.badge[0]).uint(l.badge[1]);
+          if (l.badge[2] === null) w.null();
+          else w.uint(l.badge[2]);
+        }
+      }
     } else if (variant === 3) {
       w.variant(3, 1).array(2).array(1).array(3).uint(1).uint(1000);
       w.array(2).uint(0).array(1).str("Fix it");
@@ -995,6 +1051,115 @@ describe("MuxyBackend agent threads over the protocol", () => {
     ]);
   });
 
+  test("Atur Terminal 2.3.0: listings add background, parent and pull request; agents their models", async () => {
+    const { server, backend } = setup();
+    server.listings = [
+      { session: "20", background: 2, parent: "23", badge: [12, 2, 1] },
+      { session: "23", background: 0, parent: null, badge: null },
+    ];
+    server.claudeModels = [
+      ["claude-opus-5-5", "Claude Opus 5.5"],
+      ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
+    ];
+    const list = await backend.listThreads();
+    expect(list.threads.map((t) => [t.id, t.background, t.parent, t.pullRequest])).toEqual([
+      ["20", 2, "23", { number: 12, state: "merged", checks: "passed" }],
+      // Not in ListThreads' answer: as from an older server.
+      ["21", undefined, undefined, undefined],
+      ["23", 0, null, null],
+    ]);
+    expect(list.agents[0]).toEqual({
+      agent: "claude",
+      available: true,
+      reason: null,
+      models: [
+        {
+          id: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          default: true,
+          efforts: ["high"],
+          defaultEffort: "high",
+          fast: false,
+        },
+        {
+          id: "claude-sonnet-5-5",
+          name: "Claude Sonnet 5.5",
+          efforts: ["high"],
+          defaultEffort: "high",
+          fast: false,
+        },
+      ],
+      plan: true,
+    });
+    // A server without ListThreads lists the threads as before.
+    server.unsupportedAgent.add(14);
+    expect((await backend.listThreads()).threads[0]).not.toHaveProperty("background");
+  });
+
+  test("Atur Terminal 2.3.0 requests: question, queue, go on, rewind, steer", async () => {
+    const { server, backend } = setup();
+    const last = () => server.agentRequests.at(-1);
+    await backend.answerQuestion("20", "q1", [{ selected: ["SQLite"], text: null }]);
+    expect(last()).toEqual([18, [20, "q1", [[["SQLite"]]]]]);
+    await backend.answerQuestion("20", "q1", null);
+    expect(last()).toEqual([18, [20, "q1"]]);
+    await backend.changeQueued("20", "18446744073709551615", "sendNow");
+    expect(last()).toEqual([16, [20, 18446744073709551615n, [2, []]]]);
+    await backend.changeQueued("20", "3", "remove");
+    expect(last()).toEqual([16, [20, 3, [1, []]]]);
+    await expect(backend.changeQueued("20", "18446744073709551616", "remove")).rejects.toThrow(
+      InputError,
+    );
+    await backend.resumeThread("20");
+    expect(last()).toEqual([25, [20]]);
+    await backend.rewindThread("20", 12, true, "Use a cookie instead");
+    expect(last()).toEqual([20, [20, 12, true, "Use a cookie instead"]]);
+    await backend.promptThread("20", "now", true);
+    expect(last()).toEqual([4, [20, "now", [], true]]);
+    // A question answered can leave the thread blocked on the next one: the revision moves.
+    await backend.listPanes();
+    expect((await backend.pollThreads()).revision).toBe("1:2");
+    await expect(backend.resumeThread("404")).rejects.toThrow(PaneGoneError);
+  });
+
+  test("an Atur Terminal without the new requests answers 501", async () => {
+    const { server, backend } = setup();
+    for (const v of [15, 16, 18, 20, 25]) server.unsupportedAgent.add(v);
+    const calls = [
+      () => backend.answerQuestion("20", "q1", null),
+      () => backend.changeQueued("20", "3", "remove"),
+      () => backend.resumeThread("20"),
+      () => backend.rewindThread("20", 12, false, null),
+    ];
+    for (const call of calls) {
+      const error = await call().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ThreadsUnsupportedError);
+      expect((error as Error).message).toBe(
+        "Atur Terminal 2.2.0 can't do this yet: update Atur Terminal on your computer",
+      );
+    }
+    // Its Open reply has no settings: nothing to merge over, so nothing is sent.
+    const before = server.agentRequests.length;
+    await expect(backend.configureThread("20", { plan: false })).rejects.toThrow(
+      "can't change a thread's settings yet: update Atur Terminal",
+    );
+    expect(server.agentRequests.slice(before).map(([v]) => v)).toEqual([2]);
+  });
+
+  test("settings are merged over the thread's current ones", async () => {
+    const { server, backend } = setup();
+    server.threadSettings = ["claude-sonnet-5-5", "high", false, 1, true];
+    await backend.configureThread("20", { plan: false });
+    expect(server.agentRequests.at(-1)).toEqual([
+      15,
+      [20, ["claude-sonnet-5-5", "high", false, 1]],
+    ]);
+    await backend.configureThread("20", { model: null, access: "full", fast: true });
+    expect(server.agentRequests.at(-1)).toEqual([15, [20, [null, "high", true, 2, true]]]);
+    // The info channel opened to read them is detached again.
+    await eventually(() => server.detached.length >= 2, "detached");
+  });
+
   test("polling lists activity of sessions that are not terminals", async () => {
     const { backend } = setup();
     await backend.listPanes();
@@ -1296,6 +1461,11 @@ describe("MuxyBackend agent threads over the protocol", () => {
           ],
           terminal: null,
           link: null,
+          settings: null,
+          queue: { prompts: [], paused: false },
+          pendingQuestions: [],
+          background: { count: 0, tasks: [] },
+          held: null,
         },
         records: [{ seq: 1, time: 1000, event: { kind: "prompt", text: "Fix it" } }],
         moreBefore: true,

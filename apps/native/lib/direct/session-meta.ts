@@ -77,3 +77,25 @@ export function directSessionDetail(session: DirectSession): string {
   }
   return parts.join(" · ");
 }
+
+/**
+ * The sessions that are terminals: agent threads open on the thread screen, never as one. A core
+ * that reports a session's kind decides; else a session whose id is a known thread's is left out.
+ * `threadSessions` holds the bare session ids of the account's threads.
+ */
+export function terminalSessions(
+  sessions: readonly DirectSession[],
+  threadSessions: ReadonlySet<string>,
+): DirectSession[] {
+  return sessions.filter((session) =>
+    session.kind !== undefined ? session.kind !== "thread" : !threadSessions.has(session.id),
+  );
+}
+
+/** The computer refused to attach because the session is an agent thread (older app flow). */
+export function isThreadRefusal(message: string): boolean {
+  return /agent thread/i.test(message);
+}
+
+/** What a direct pane says when the session turned out to be an agent thread. */
+export const THREAD_SESSION_TEXT = "Agent threads open through your Atur account.";

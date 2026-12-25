@@ -1,6 +1,7 @@
 import "@/unistyles";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Ionicons } from "@expo/vector-icons";
+import * as Haptics from "expo-haptics";
 import { router, Stack } from "expo-router";
 import * as WebBrowser from "expo-web-browser";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -10,13 +11,34 @@ import { StyleSheet, useUnistyles } from "react-native-unistyles";
 
 import { KeyboardFrame } from "@/components/keyboard-frame";
 import { ApprovalBar } from "@/components/thread/approval-bar";
+import { QuestionCard } from "@/components/thread/question-card";
+import { QueueList } from "@/components/thread/queue-list";
 import { ThreadComposer } from "@/components/thread/thread-composer";
-import { ThreadEntryRow } from "@/components/thread/thread-entries";
+import { openThread } from "@/components/thread/thread-create";
+import { ThreadEntryRow, type PromptEntry } from "@/components/thread/thread-entries";
 import { EmptyState, Text } from "@/components/ui";
-import { issueRouteOf, threadApi, type ThreadDecision, type ThreadLink } from "@/lib/thread-api";
-import { AGENT_LABEL, canStop, STATE_LABEL, threadTitle } from "@/lib/thread-meta";
+import {
+  issueRouteOf,
+  siblingThreadId,
+  threadApi,
+  type QuestionAnswer,
+  type ThreadDecision,
+  type ThreadHeld,
+  type ThreadLink,
+  type ThreadPullRequest,
+} from "@/lib/thread-api";
+import {
+  actionErrorText,
+  AGENT_LABEL,
+  canRewind,
+  canStop,
+  heldText,
+  threadStatusLabel,
+  threadTitle,
+  turnRunning,
+} from "@/lib/thread-meta";
 import { useThreadStream, type ThreadStreamStatus } from "@/lib/thread-stream";
-import type { ThreadEntry } from "@/lib/thread-transcript";
+import { entrySeq, lastPlanId, screenEntries, type ThreadEntry } from "@/lib/thread-transcript";
 
 const STATUS_LABEL: Record<ThreadStreamStatus, string> = {
   connecting: "Connecting",
@@ -45,11 +67,16 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
   const agent = stream.info?.agent ?? summary?.agent ?? "other";
   const title = threadTitle({ title: stream.title ?? summary?.title ?? "", agent });
   const state = stream.state ?? summary?.state ?? null;
+  const background = stream.info ? stream.background.count : (summary?.background ?? 0);
+  const running = turnRunning(state);
 
-  // Approvals answered here hide at once; the stream's approvalResolved confirms them.
+  // Approvals and questions answered here hide at once; the stream's resolved events confirm them.
   const [answered, setAnswered] = useState<ReadonlySet<string>>(new Set());
   const waiting = stream.pending.filter((a) => !answered.has(a.id));
   const shown = waiting.find((a) => a.id === approval) ?? waiting[0];
+  const [answeredQuestions, setAnsweredQuestions] = useState<ReadonlySet<string>>(new Set());
+  const questions = stream.questions.filter((q) => !answeredQuestions.has(q.id));
+  const question = questions[0];
 
   const answer = useMutation({
     mutationFn: ({ id, decision }: { id: string; decision: ThreadDecision }) =>
@@ -58,20 +85,58 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
       setAnswered((prev) => new Set(prev).add(id));
       void qc.invalidateQueries({ queryKey: ["threads"] });
     },
-    onError: (error) =>
-      Alert.alert("Couldn't send the answer", error instanceof Error ? error.message : undefined),
+    onError: (error) => Alert.alert("Couldn't send the answer", actionErrorText(error)),
+  });
+
+  const reply = useMutation({
+    mutationFn: ({ id, answers }: { id: string; answers: QuestionAnswer[] | null }) =>
+      threadApi.question(threadId, id, answers),
+    onSuccess: (_, { id }) => {
+      setAnsweredQuestions((prev) => new Set(prev).add(id));
+      void qc.invalidateQueries({ queryKey: ["threads"] });
+    },
+    onError: (error) => Alert.alert("Couldn't send the answer", actionErrorText(error)),
+  });
+
+  const queueAction = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: "remove" | "sendNow" }) =>
+      threadApi.queue(threadId, id, action),
+    onError: (error, { action }) =>
+      Alert.alert(
+        action === "remove" ? "Couldn't remove the message" : "Couldn't send the message",
+        actionErrorText(error),
+      ),
+  });
+
+  const resume = useMutation({
+    mutationFn: () => threadApi.resume(threadId),
+    onError: (error) => Alert.alert("Couldn't go on", actionErrorText(error)),
+  });
+
+  const rewind = useMutation({
+    mutationFn: ({ prompt, files }: { prompt: number; files: boolean }) =>
+      threadApi.rewind(threadId, prompt, files),
+    onError: (error) => Alert.alert("Couldn't go back", actionErrorText(error)),
+  });
+
+  const carryOut = useMutation({
+    mutationFn: async () => {
+      await threadApi.settings(threadId, { plan: false });
+      await threadApi.prompt(threadId, "Carry out the plan.");
+    },
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["threads"] }),
+    onError: (error) => Alert.alert("Couldn't start on the plan", actionErrorText(error)),
   });
 
   const stop = useMutation({
     mutationFn: () => threadApi.interrupt(threadId),
-    onError: (error) =>
-      Alert.alert("Couldn't stop the agent", error instanceof Error ? error.message : undefined),
+    onError: (error) => Alert.alert("Couldn't stop the agent", actionErrorText(error)),
   });
 
   const { status, retry } = stream;
   const sendPrompt = useCallback(
-    async (text: string) => {
-      await threadApi.prompt(threadId, text);
+    async (text: string, steer: boolean) => {
+      await threadApi.prompt(threadId, text, steer);
       void qc.invalidateQueries({ queryKey: ["threads"] });
       // A thread whose stream ended picks up again with the new turn.
       if (status === "closed" || status === "unreachable") retry();
@@ -79,8 +144,67 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
     [threadId, qc, status, retry],
   );
 
-  // Newest at the bottom: an inverted list, so older pages extend the top.
-  const rows = useMemo(() => stream.entries.slice().reverse(), [stream.entries]);
+  // "Go back to here" on a long press of one of the user's prompts, when its checkpoint allows.
+  const { checkpoint } = stream;
+  const queued = stream.queue.prompts.length;
+  const rewindRef = useRef(rewind.mutate);
+  rewindRef.current = rewind.mutate;
+  const onPromptLongPress = useCallback(
+    (entry: PromptEntry) => {
+      const seq = entrySeq(entry);
+      const point = checkpoint(seq);
+      if (!canRewind(state, point, queued)) return;
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+      const go = (files: boolean) => rewindRef.current({ prompt: seq, files });
+      Alert.alert(
+        "Go back to here?",
+        "The conversation from this message on is hidden and the agent continues from before it.",
+        [
+          { text: "Cancel", style: "cancel" },
+          ...(point?.files
+            ? [
+                { text: "Go back, keep files", onPress: () => go(false) },
+                {
+                  text: "Go back and restore files",
+                  style: "destructive" as const,
+                  onPress: () => go(true),
+                },
+              ]
+            : [{ text: "Go back", style: "destructive" as const, onPress: () => go(false) }]),
+        ],
+      );
+    },
+    [checkpoint, state, queued],
+  );
+
+  const onOpenThread = useCallback(
+    (bare: string) => openThread(siblingThreadId(threadId, bare)),
+    [threadId],
+  );
+
+  // "Carry out the plan" on the newest plan while the thread is in plan mode and idle.
+  const planId = useMemo(() => lastPlanId(stream.entries), [stream.entries]);
+  const planMode = stream.settings?.plan === true;
+  const { mutate: carryOutPlan, isPending: carrying } = carryOut;
+  const planAction = useMemo(
+    () => (planMode && !running ? { busy: carrying, onPress: () => carryOutPlan() } : null),
+    [planMode, running, carrying, carryOutPlan],
+  );
+
+  // Newest at the bottom: an inverted list, so older pages extend the top. What the approval bar
+  // and the question card show is left out of the list.
+  const shownId = shown?.id ?? null;
+  const questionId = question?.id ?? null;
+  const rows = useMemo(
+    () =>
+      screenEntries(stream.entries, {
+        approval: shownId,
+        questions: new Set(questionId ? [questionId] : []),
+      })
+        .slice()
+        .reverse(),
+    [stream.entries, shownId, questionId],
+  );
   const { approvalIndex, entries } = stream;
   const highlightId = useMemo(() => {
     if (!approval) return null;
@@ -89,9 +213,32 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
   }, [approval, approvalIndex, entries]);
   const renderItem = useCallback(
     ({ item }: { item: ThreadEntry }) => (
-      <ThreadEntryRow entry={item} threadId={threadId} highlight={item.id === highlightId} />
+      <ThreadEntryRow
+        entry={item}
+        threadId={threadId}
+        highlight={item.id === highlightId}
+        onPromptLongPress={
+          item.kind === "prompt" &&
+          !item.from &&
+          canRewind(state, checkpoint(entrySeq(item)), queued)
+            ? onPromptLongPress
+            : undefined
+        }
+        planAction={item.kind === "plan" && item.id === planId ? planAction : undefined}
+        onOpenThread={onOpenThread}
+      />
     ),
-    [highlightId, threadId],
+    [
+      highlightId,
+      threadId,
+      state,
+      checkpoint,
+      queued,
+      onPromptLongPress,
+      planId,
+      planAction,
+      onOpenThread,
+    ],
   );
 
   // A notification's approval: scroll to it once, paging back a little if it is older.
@@ -100,8 +247,14 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
   const seekPages = useRef(0);
   const { loadOlder, moreBefore, loadingOlder } = stream;
   const opened = stream.info !== null;
+  const onBar = shownId === approval;
   useEffect(() => {
     if (!approval || !opened || sought.current === approval) return;
+    // The approval bar shows it: nothing to scroll to.
+    if (onBar) {
+      sought.current = approval;
+      return;
+    }
     const at = rows.findIndex((row) => row.id === highlightId);
     if (highlightId && at >= 0) {
       sought.current = approval;
@@ -116,7 +269,7 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
       seekPages.current += 1;
       loadOlder();
     }
-  }, [approval, opened, rows, highlightId, moreBefore, loadingOlder, loadOlder]);
+  }, [approval, opened, onBar, rows, highlightId, moreBefore, loadingOlder, loadOlder]);
 
   const gone = status === "unreachable";
   const statusDot =
@@ -142,7 +295,11 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
                 </Text>
               </View>
               <Text style={styles.subtitle} numberOfLines={1}>
-                {[AGENT_LABEL[agent], state ? STATE_LABEL[state] : null, summary?.projectName]
+                {[
+                  AGENT_LABEL[agent],
+                  state ? threadStatusLabel(state, background) : null,
+                  summary?.projectName,
+                ]
                   .filter(Boolean)
                   .join(" · ")}
               </Text>
@@ -169,6 +326,12 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
       />
       <KeyboardFrame variant="fill">
         {stream.link ? <IssueLinkBar link={stream.link} /> : null}
+        {stream.pullRequests.length > 0 ? (
+          <PullRequestChips pullRequests={stream.pullRequests} />
+        ) : null}
+        {stream.held ? (
+          <HeldBanner held={stream.held} busy={resume.isPending} onGoOn={() => resume.mutate()} />
+        ) : null}
         {stream.terminal ? (
           <View style={styles.banner} accessibilityRole="summary">
             <Ionicons name="terminal-outline" size={16} color={theme.colors.foreground} />
@@ -236,6 +399,22 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
             }
           />
         )}
+        <QueueList
+          queue={stream.queue}
+          busy={queueAction.isPending ? (queueAction.variables?.id ?? null) : null}
+          onRemove={(prompt) => queueAction.mutate({ id: prompt.id, action: "remove" })}
+          onSendNow={(prompt) => queueAction.mutate({ id: prompt.id, action: "sendNow" })}
+        />
+        {question ? (
+          <QuestionCard
+            key={question.id}
+            request={question}
+            waiting={questions.length}
+            busy={reply.isPending}
+            onAnswer={(answers) => reply.mutate({ id: question.id, answers })}
+            onSkip={() => reply.mutate({ id: question.id, answers: null })}
+          />
+        ) : null}
         {shown ? (
           <ApprovalBar
             approval={shown}
@@ -248,6 +427,8 @@ export function ThreadScreen({ threadId, approval }: { threadId: string; approva
           onSend={sendPrompt}
           disabled={stream.terminal !== null}
           placeholder={stream.terminal !== null ? "Open in a terminal" : undefined}
+          running={running}
+          canSteer={running && questions.length === 0}
         />
       </KeyboardFrame>
     </View>
@@ -278,6 +459,62 @@ function IssueLinkBar({ link }: { link: ThreadLink }) {
       </Text>
       <Ionicons name="chevron-forward" size={14} color={theme.colors.mutedForeground} />
     </Pressable>
+  );
+}
+
+/** The thread's pull requests as number chips; tapping one opens it. */
+function PullRequestChips({ pullRequests }: { pullRequests: readonly ThreadPullRequest[] }) {
+  const { theme } = useUnistyles();
+  return (
+    <View style={styles.prRow}>
+      <Ionicons name="git-pull-request-outline" size={14} color={theme.colors.mutedForeground} />
+      {pullRequests.map((pr) => (
+        <Pressable
+          key={pr.url}
+          accessibilityRole="link"
+          accessibilityLabel={`Pull request ${pr.number}${pr.repository ? ` in ${pr.repository}` : ""}`}
+          onPress={() => void WebBrowser.openBrowserAsync(pr.url)}
+          hitSlop={4}
+          style={({ pressed }) => [styles.prChip, pressed && styles.pressed]}
+        >
+          <Text style={styles.prLabel}>#{pr.number}</Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+/** What other threads sent waits for the user: why, and "Go on" to let it in. */
+function HeldBanner({
+  held,
+  busy,
+  onGoOn,
+}: {
+  held: ThreadHeld;
+  busy: boolean;
+  onGoOn: () => void;
+}) {
+  const { theme } = useUnistyles();
+  return (
+    <View style={styles.banner} accessibilityRole="summary">
+      <Ionicons name="pause-circle-outline" size={16} color={theme.colors.amber} />
+      <Text style={styles.bannerText}>{heldText(held)}</Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Go on"
+        accessibilityState={{ disabled: busy, busy }}
+        disabled={busy}
+        onPress={onGoOn}
+        hitSlop={6}
+        style={({ pressed }) => [styles.goOn, pressed && styles.pressed]}
+      >
+        {busy ? (
+          <ActivityIndicator size="small" color={theme.colors.primaryForeground} />
+        ) : (
+          <Text style={styles.goOnLabel}>Go on</Text>
+        )}
+      </Pressable>
+    </View>
   );
 }
 
@@ -374,5 +611,38 @@ const styles = StyleSheet.create((theme) => ({
     borderBottomColor: theme.colors.hairline,
   },
   bannerText: { flex: 1, fontSize: theme.fontSize.sm },
+  goOn: {
+    minWidth: 64,
+    height: 32,
+    paddingHorizontal: theme.spacing.md,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: theme.colors.primary,
+  },
+  goOnLabel: {
+    fontSize: theme.fontSize.sm,
+    fontFamily: theme.fonts.bold,
+    color: theme.colors.primaryForeground,
+  },
+  prRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: theme.spacing.xs,
+    paddingHorizontal: theme.spacing.lg,
+    paddingVertical: theme.spacing.xs,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: theme.colors.hairline,
+  },
+  prChip: {
+    paddingHorizontal: theme.spacing.sm,
+    paddingVertical: 2,
+    borderRadius: theme.radius.pill,
+    borderWidth: 1,
+    borderColor: theme.colors.hairline,
+    backgroundColor: theme.colors.card,
+  },
+  prLabel: { fontSize: theme.fontSize.xs, fontFamily: theme.fonts.mono },
   errorText: { fontSize: theme.fontSize.sm, color: theme.colors.destructive },
 }));

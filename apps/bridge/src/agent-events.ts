@@ -221,6 +221,12 @@ export interface ThreadEvent {
   approval_id: string | null;
   approval_title: string | null;
   /**
+   * For "blocked" with no approval waiting: the first waiting question (bridge
+   * 0.6.0). `question_text` is its first part's text, cut like an approval title.
+   */
+  question_id?: string | null;
+  question_text?: string | null;
+  /**
    * For "done": the finished turn's last record (its `turnFinished`), so the
    * Worker reads that turn even when a new prompt started another (ATUR-11).
    */
@@ -240,9 +246,32 @@ export async function lastTurnSeq(threads: ThreadBackend, id: string): Promise<n
   return records.at(-1)?.seq ?? null;
 }
 
+/** The longest question text a push carries (the Worker cuts approval titles at 300). */
+const QUESTION_TEXT_MAX = 300;
+
+function questionText(text: string): string | null {
+  const s = text.replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  const chars = [...s];
+  return chars.length > QUESTION_TEXT_MAX
+    ? `${chars.slice(0, QUESTION_TEXT_MAX - 1).join("")}…`
+    : s;
+}
+
+/**
+ * What a blocked thread waits for, as `approvalPushed` remembers it: an
+ * approval by its id, a question as `question:<id>` (the two id spaces differ).
+ */
+export function waitingKey(event: ThreadEvent): string | null {
+  if (event.approval_id) return event.approval_id;
+  if (event.question_id) return `question:${event.question_id}`;
+  return null;
+}
+
 /**
  * The push event for a thread transition, from the thread's info read after it.
- * Null for a "blocked" thread whose approvals were all answered meanwhile.
+ * Null for a "blocked" thread whose approvals and questions were all answered meanwhile.
+ * A waiting approval comes first; with none, the first waiting question.
  */
 export async function threadEvent(
   threads: ThreadBackend,
@@ -250,7 +279,8 @@ export async function threadEvent(
 ): Promise<ThreadEvent | null> {
   const info = await threads.threadInfo(t.pane_id);
   const approval = info.pending[0] ?? null;
-  if (t.status === "blocked" && !approval) return null;
+  const question = approval ? null : (info.pendingQuestions[0] ?? null);
+  if (t.status === "blocked" && !approval && !question) return null;
   let turnSeq: number | null = null;
   if (t.status === "done") {
     try {
@@ -267,6 +297,14 @@ export async function threadEvent(
     title: info.title.trim() || null,
     approval_id: t.status === "blocked" ? (approval?.id ?? null) : null,
     approval_title: t.status === "blocked" ? (approval?.title ?? null) : null,
+    ...(t.status === "blocked" && question
+      ? {
+          question_id: question.id,
+          question_text: questionText(
+            question.questions[0]?.text || question.questions[0]?.header || "",
+          ),
+        }
+      : {}),
     ...(t.status === "done" ? { turn_seq: turnSeq } : {}),
   };
 }
@@ -280,7 +318,7 @@ export class AgentEventWatcher {
   private readonly tracker: AgentStateTracker;
   /** Agent threads, tracked by session id apart from panes (a separate id space). */
   private readonly threadTracker: AgentStateTracker;
-  /** Approval id last pushed per thread while it stays blocked. */
+  /** What a thread waited for when last pushed while it stays blocked (see `waitingKey`). */
   private readonly approvalPushed = new Map<string, string>();
   /** `pollThreads` revision of the last look at blocked threads' approvals. */
   private threadRevision: string | null = null;
@@ -378,9 +416,9 @@ export class AgentEventWatcher {
     const transitions = this.threadTracker.observe(tracked, Date.now());
     for (const t of transitions) await this.sendThread(threads, t, null);
 
-    // A thread can stay "blocked" from one approval to the next (one answered,
-    // another already waiting): the state never changes, so look at its first
-    // pending approval, but only once something changed since the last look.
+    // A thread can stay "blocked" from one approval or question to the next (one
+    // answered, another already waiting): the state never changes, so look at what
+    // it waits for first, but only once something changed since the last look.
     if (poll.revision === this.threadRevision) return;
     this.threadRevision = poll.revision;
     const fresh = new Set(transitions.map((t) => t.pane_id));
@@ -398,7 +436,7 @@ export class AgentEventWatcher {
     }
   }
 
-  /** Pushes a thread transition; a "blocked" one only when its approval is not `skip`. */
+  /** Pushes a thread transition; a "blocked" one only when what it waits for is not `skip`. */
   private async sendThread(
     threads: ThreadBackend,
     t: AgentTransition,
@@ -411,10 +449,9 @@ export class AgentEventWatcher {
       console.error(`agent-events: thread ${t.pane_id} info failed:`, e);
       return;
     }
-    if (!event || (skip !== null && event.approval_id === skip)) return;
-    if (event.status === "blocked" && event.approval_id) {
-      this.approvalPushed.set(t.pane_id, event.approval_id);
-    }
+    const waiting = event ? waitingKey(event) : null;
+    if (!event || (skip !== null && waiting === skip)) return;
+    if (event.status === "blocked" && waiting) this.approvalPushed.set(t.pane_id, waiting);
     const sent = this.relay?.sendEvent(event) ?? false;
     console.log(
       `agent-events: thread ${t.pane_id} ${t.status} → relay${sent ? "" : " (queued, offline)"}`,

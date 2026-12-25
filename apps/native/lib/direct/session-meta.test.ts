@@ -11,7 +11,9 @@ import {
   directAttention,
   directSessionDetail,
   directSessionTitle,
+  isThreadRefusal,
   openableSessions,
+  terminalSessions,
 } from "@/lib/direct/session-meta";
 import { session } from "@/lib/direct/test-support";
 import { DirectError } from "@/modules/atur-direct/src/types";
@@ -120,4 +122,18 @@ test("the badge and the settings name the transport in use", () => {
   expect(describeTransport("udp", "")).toBe("UDP");
   expect(describeTransport("tls", "older server")).toBe("TLS (older server)");
   expect(describeTransport("tls", "")).toBe("TLS");
+});
+
+test("agent threads are never listed as terminals", () => {
+  const sessions = [
+    session("1"),
+    session("2"),
+    session("3", { kind: "thread" }),
+    session("4", { kind: "terminal" }),
+  ];
+  // No kind from the core: a known thread's session id decides.
+  expect(terminalSessions(sessions, new Set(["2", "4"])).map((s) => s.id)).toEqual(["1", "4"]);
+  expect(terminalSessions(sessions, new Set()).map((s) => s.id)).toEqual(["1", "2", "4"]);
+  expect(isThreadRefusal("this session is an agent thread; update the app to open it")).toBe(true);
+  expect(isThreadRefusal("no such session")).toBe(false);
 });

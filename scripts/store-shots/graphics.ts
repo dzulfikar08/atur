@@ -27,14 +27,14 @@ await sharp(ICON)
   .png()
   .toFile(join(OUT, "play-icon-512.png"));
 
-// Feature graphic: graphite field, the Atur roof mark, wordmark and the store tagline.
+// Feature graphic: graphite field, the Atur arch mark, wordmark and the store tagline.
 const W = 1024;
 const H = 500;
-// Mark path extents are x 212..812, y 225..736; scaled 0.55 and placed at x=80, vertically centred.
-const mark = `<g transform="translate(-36.6 -14.3) scale(0.55)" fill="#F5F5F5">
-  <path d="M212 736 512 225 812 736H706L512 406 318 736Z"/>
-  <path d="M458 590 512 498 566 590V736H458Z"/>
-</g>`;
+// The path of logo.svg spans x 0..814, y 0..689; scaled to 330 wide and placed at x=80, vertically centred.
+const logo = await Bun.file(join(import.meta.dir, "../../apps/app/public/logo.svg")).text();
+const path = / d="([^"]+)"/.exec(logo)?.[1];
+if (!path) throw new Error("no path in apps/app/public/logo.svg");
+const mark = `<path transform="translate(80 110) scale(0.4054)" fill="#F5F5F5" fill-rule="evenodd" d="${path}"/>`;
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">
   <rect width="${W}" height="${H}" fill="#171717"/>
   <rect x="0" y="${H - 8}" width="${W}" height="8" fill="#F5F5F5" fill-opacity=".08"/>

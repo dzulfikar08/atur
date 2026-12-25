@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { lexer, type Token, type Tokens } from "marked";
-import { Fragment, useMemo, type ReactNode } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { Linking, ScrollView, View } from "react-native";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 
@@ -148,15 +148,30 @@ function List({ list }: { list: Tokens.List }) {
   );
 }
 
+/** The narrowest a table column gets, in points. */
+const TABLE_COLUMN = 140;
+
+/**
+ * A table of equally wide columns: they share the full width when each gets at least
+ * TABLE_COLUMN of it, else the table scrolls sideways.
+ */
 function Table({ table }: { table: Tokens.Table }) {
   const rows = [table.header, ...table.rows];
+  const [width, setWidth] = useState(0);
+  // Less the table's 1-point border on each side, so a fitting table doesn't scroll.
+  const column = Math.max(TABLE_COLUMN, (width - 2) / Math.max(1, table.header.length));
   return (
-    <ScrollView horizontal style={styles.table} nestedScrollEnabled>
+    <ScrollView
+      horizontal
+      style={styles.table}
+      nestedScrollEnabled
+      onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
+    >
       <View>
         {rows.map((cells, r) => (
           <View key={r} style={styles.tableRow}>
             {cells.map((cell, c) => (
-              <View key={c} style={[styles.cell, r === 0 && styles.cellHead]}>
+              <View key={c} style={[styles.cell, { width: column }, r === 0 && styles.cellHead]}>
                 <Text
                   style={[
                     styles.cellText,
@@ -301,7 +316,6 @@ const styles = StyleSheet.create((theme) => ({
   },
   tableRow: { flexDirection: "row" },
   cell: {
-    width: 140,
     padding: theme.spacing.sm,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: theme.colors.hairline,

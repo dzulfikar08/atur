@@ -40,6 +40,8 @@ const SEQ = /^[0-9]{1,16}$/;
 // A prompt may be 1 MiB; JSON escaping grows it.
 const MAX_BODY_BYTES = 3 * 1024 * 1024;
 const OLD_BRIDGE_ERROR = "this bridge is too old for agent threads; update atur-bridge";
+/** A route bridge 0.6.0 added (questions, queue, resume, rewind, settings) on an older bridge. */
+const OLD_BRIDGE_ROUTE_ERROR = "Update atur-bridge on your computer";
 
 type Ctx = Context<{ Bindings: Env }>;
 
@@ -77,18 +79,23 @@ async function call(
   return callBridge(c.env, c.get("user").sub, machineId, method, path, body);
 }
 
-/** The bridge's reply as the client's; `rewrite` maps a successful JSON body. */
+/**
+ * The bridge's reply as the client's; `rewrite` maps a successful JSON body.
+ * `oldBridge` is the 501 message when the bridge lacks the route (its generic
+ * 404, never a thread's "not found").
+ */
 function reply(
   c: Ctx,
   res: RelayResponse | null,
   rewrite?: (body: Record<string, unknown>) => unknown,
+  oldBridge = OLD_BRIDGE_ERROR,
 ): Response {
   if (!res) return c.json({ error: "execution plane unreachable" }, 502);
   const text = new TextDecoder().decode(res.body);
   const parsed = parse(text);
   // A bridge without thread routes answers its generic 404.
   if (res.status === 404 && isRecord(parsed) && parsed.error === "not found") {
-    return c.json({ error: OLD_BRIDGE_ERROR }, 501);
+    return c.json({ error: oldBridge }, 501);
   }
   if (res.status >= 200 && res.status < 300 && rewrite && isRecord(parsed)) {
     return c.json(rewrite(parsed) as Record<string, unknown>, res.status as 200);
@@ -99,10 +106,16 @@ function reply(
   });
 }
 
-/** A bridge-local thread summary as the client sees it. */
+/** A bridge-local thread summary as the client sees it; `parent` (bridge 0.6.0) is namespaced too. */
 function prefixThread(machineId: string, thread: unknown): unknown {
   if (!isRecord(thread) || typeof thread.id !== "string") return null;
-  return { ...thread, id: prefixPaneId(machineId, thread.id) };
+  return {
+    ...thread,
+    id: prefixPaneId(machineId, thread.id),
+    ...(typeof thread.parent === "string"
+      ? { parent: prefixPaneId(machineId, thread.parent) }
+      : {}),
+  };
 }
 
 async function readBody(c: Ctx): Promise<string> {
@@ -395,5 +408,57 @@ for (const action of ["prompt", "interrupt", "answer"] as const) {
       await auditThread(getDb(c.env.DB), c.get("user").sub, `thread-${action}:${id}${extra}`);
     }
     return reply(c, res);
+  });
+}
+
+/** What a pane_audit row names of a 0.6.0 action's body: a few short strings, never text. */
+function newerAuditDetail(action: string, body: unknown): string {
+  if (!isRecord(body)) return "";
+  const flag = (v: unknown) => (typeof v === "boolean" ? String(v) : undefined);
+  switch (action) {
+    case "question":
+      return auditDetail({
+        question: body.question,
+        answer: body.answers === null ? "declined" : "answered",
+      });
+    case "queue":
+      return auditDetail({ id: body.id, action: body.action });
+    case "rewind":
+      return auditDetail({
+        prompt: typeof body.prompt === "number" ? String(body.prompt) : undefined,
+        files: flag(body.restore_files),
+        text: typeof body.text === "string" && body.text !== "" ? "yes" : undefined,
+      });
+    case "settings":
+      return auditDetail({
+        model: body.model === null ? "default" : body.model,
+        effort: body.effort === null ? "default" : body.effort,
+        fast: flag(body.fast),
+        access: body.access,
+        plan: flag(body.plan),
+      });
+    default:
+      return "";
+  }
+}
+
+// Bridge 0.6.0 (Atur Terminal 2.3.0): answer a question, change the queue, let a
+// held thread go on, rewind, change settings. Driving the agent: signed-in only,
+// audited like an answer. A bridge before 0.6.0 answers its generic 404: 501.
+for (const action of ["question", "queue", "resume", "rewind", "settings"] as const) {
+  agentThreadRoutes.post(`/:id/${action}`, async (c) => {
+    requireSignedIn(c, "drive agent threads");
+    const id = c.req.param("id");
+    const { machine, session } = await ownedThread(c, id);
+    const body = await readBody(c);
+    const res = await call(c, machine.id, "POST", `/threads/${session}/${action}`, body);
+    if (res && res.status >= 200 && res.status < 300) {
+      await auditThread(
+        getDb(c.env.DB),
+        c.get("user").sub,
+        `thread-${action}:${id}${newerAuditDetail(action, parse(body))}`,
+      );
+    }
+    return reply(c, res, undefined, OLD_BRIDGE_ROUTE_ERROR);
   });
 }
