@@ -31,6 +31,8 @@ import {
   type CreatedWorkspace,
   type PaneBackend,
   type PaneSummary,
+  type QuestionAnswer,
+  type QueueAction,
   type ScreenRead,
   type SplitDirection,
   type StartThreadOptions,
@@ -48,11 +50,14 @@ import {
   PROVIDER_BY_AGENT,
   agentName,
   infoJson,
+  modelJson,
+  pullRequestBadgeJson,
   recordJson,
   threadState,
   titleOf,
   type AgentOptionJson,
   type DecisionName,
+  type SettingsJson,
   type ThreadInfoJson,
   type ThreadLinkJson,
   type ThreadListJson,
@@ -79,6 +84,7 @@ import {
   requests,
   sessionIdText,
   str,
+  WireError,
   type AgentActivity,
   type AgentReply,
   type Cbor,
@@ -87,6 +93,7 @@ import {
   type ProjectSession,
   type SessionInfo,
   type SessionMeta,
+  type ThreadListingWire,
   type U64,
 } from "./muxy-wire";
 import { SizeHolders, type GridSize, type SizeTiming } from "./sizer";
@@ -1122,12 +1129,17 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
     return conn;
   }
 
-  /** Server refusals as the bridge's error kinds (404 unknown thread, 400 bad input). */
-  private threadError(e: unknown, id?: string): unknown {
+  /**
+   * Server refusals as the bridge's error kinds (404 unknown thread, 400 bad
+   * input). With `newer`, the request is one an older server doesn't know, and
+   * its "unsupported" means the server needs an update (501), not bad input.
+   */
+  private threadError(e: unknown, id?: string, newer = false): unknown {
     if (!(e instanceof MuxyServerError)) return e;
     if (e.code === ErrorCode.UnknownSession || e.code === ErrorCode.UnknownChannel) {
       return new PaneGoneError(e.message || `thread ${id ?? ""} does not exist`.trim());
     }
+    if (newer && e.code === ErrorCode.Unsupported) return this.updateNeeded("do this");
     if (
       e.code === ErrorCode.BadRequest ||
       e.code === ErrorCode.BadPath ||
@@ -1139,10 +1151,19 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
     return e;
   }
 
+  /** 501: the running Atur Terminal is older than what was asked of it. */
+  private updateNeeded(what: string): ThreadsUnsupportedError {
+    const version = this.conn?.server.version;
+    return new ThreadsUnsupportedError(
+      `Atur Terminal${version ? ` ${version}` : ""} can't ${what} yet: update Atur Terminal on your computer`,
+    );
+  }
+
   private async agentRequest(
     build: (rid: number) => Uint8Array,
     id?: string,
     sync?: (reply: AgentReply) => void,
+    newer = false,
   ): Promise<AgentReply> {
     const conn = await this.threadConnection();
     try {
@@ -1156,7 +1177,7 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
       if (reply.type !== "agent") throw new Error("unexpected reply to an agent request");
       return reply.reply;
     } catch (e) {
-      throw this.threadError(e, id);
+      throw this.threadError(e, id, newer);
     }
   }
 
@@ -1196,7 +1217,10 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
     throw new Error("the Atur Terminal session list kept changing");
   }
 
-  private summary(session: ProjectSession): ThreadSummaryJson | null {
+  private summary(
+    session: ProjectSession,
+    listing: ThreadListingWire | undefined,
+  ): ThreadSummaryJson | null {
     if (!session.thread || session.status === SESSION_UNAVAILABLE) return null;
     const id = session.info.id;
     return {
@@ -1208,7 +1232,29 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
       title: session.thread.title,
       state: threadState(this.agents.get(id)?.state),
       live: session.status === SESSION_LIVE || session.status === SESSION_STARTING,
+      ...(listing
+        ? {
+            background: listing.background,
+            parent: listing.parent,
+            pullRequest: listing.pullRequest ? pullRequestBadgeJson(listing.pullRequest) : null,
+          }
+        : {}),
     };
+  }
+
+  /** `ListThreads` (servers from 2.3.0) by session id; empty when the server can't. */
+  private async threadListings(): Promise<Map<string, ThreadListingWire>> {
+    try {
+      const reply = await this.agentRequest((rid) => requests.agentListThreads(rid));
+      if (reply.type !== "threads") return new Map();
+      return new Map(reply.threads.map((t) => [t.session, t]));
+    } catch (e) {
+      // An older server answers "unsupported"; the list goes on without the extras.
+      if (!(e instanceof InputError) && !(e instanceof WireError)) {
+        console.error("atur-term: ListThreads failed:", e);
+      }
+      return new Map();
+    }
   }
 
   async listThreads(): Promise<ThreadListJson> {
@@ -1216,24 +1262,29 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
     if (!conn?.server.features.includes(FEATURE_AGENT_THREADS)) {
       return { supported: false, threads: [], projects: [], agents: [] };
     }
-    const [agents, lists] = await Promise.all([
+    const [agents, lists, listings] = await Promise.all([
       this.agentRequest((rid) => requests.agentListAgents(rid)),
       Promise.all(this.projects.map((p) => this.projectSessions(conn, p.id))),
+      this.threadListings(),
     ]);
     const options: AgentOptionJson[] =
       agents.type === "agents"
         ? agents.agents
-            .map((a) => ({
+            .map((a): AgentOptionJson => ({
               agent: agentName(a.provider),
               available: a.available,
               reason: a.reason,
+              ...(a.models.length > 0
+                ? { models: a.models.map((m, i) => modelJson(m, i === 0)) }
+                : {}),
+              ...(a.plan ? { plan: true } : {}),
             }))
             .filter((a) => a.agent !== "other")
         : [];
     // Project by project in catalog order. Session ids are random, so they say nothing of age.
     const threads = lists
       .flat()
-      .map((s) => this.summary(s))
+      .map((s) => this.summary(s, listings.get(s.info.id)))
       .filter((t): t is ThreadSummaryJson => t !== null);
     return {
       supported: true,
@@ -1476,13 +1527,94 @@ export class MuxyBackend implements PaneBackend, ThreadBackend {
     if (reply.type !== "accepted") throw new Error("unexpected reply to an agent request");
   }
 
-  async promptThread(id: string, text: string): Promise<void> {
+  async promptThread(id: string, text: string, steer = false): Promise<void> {
     const session = MuxyBackend.threadId(id);
     if (typeof text !== "string" || text.trim() === "") throw new InputError("text is required");
     if (new TextEncoder().encode(text).length > MAX_PROMPT_BYTES) {
       throw new InputError("text is too long");
     }
-    await this.accepted((rid) => requests.agentPrompt(rid, session, text), session);
+    await this.accepted((rid) => requests.agentPrompt(rid, session, text, steer), session);
+  }
+
+  /** A request servers before 2.3.0 don't know: their "unsupported" answers 501. */
+  private async acceptedNewer(build: (rid: number) => Uint8Array, id: string): Promise<void> {
+    const reply = await this.agentRequest(build, id, undefined, true);
+    if (reply.type !== "accepted") throw new Error("unexpected reply to an agent request");
+  }
+
+  async answerQuestion(
+    id: string,
+    question: string,
+    answers: QuestionAnswer[] | null,
+  ): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    if (typeof question !== "string" || question === "") {
+      throw new InputError("question is required");
+    }
+    await this.acceptedNewer(
+      (rid) => requests.agentAnswerQuestion(rid, session, question, answers),
+      session,
+    );
+    // Like an approval: a thread with another question waiting stays blocked.
+    this.answers++;
+  }
+
+  async changeQueued(id: string, prompt: string, action: QueueAction): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    if (!/^[0-9]{1,20}$/.test(prompt) || BigInt(prompt) >= 1n << 64n) {
+      throw new InputError("id must be a queued prompt id");
+    }
+    const wire = action === "remove" ? "remove" : action === "sendNow" ? "send" : null;
+    if (wire === null) throw new InputError(`unknown queue action: ${String(action)}`);
+    await this.acceptedNewer(
+      (rid) => requests.agentQueued(rid, session, BigInt(prompt), wire),
+      session,
+    );
+  }
+
+  async resumeThread(id: string): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    await this.acceptedNewer((rid) => requests.agentGoOn(rid, session), session);
+  }
+
+  async rewindThread(
+    id: string,
+    prompt: number,
+    restoreFiles: boolean,
+    text: string | null,
+  ): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    if (!Number.isSafeInteger(prompt) || prompt < 1) throw new InputError("invalid prompt");
+    if (text !== null) {
+      if (text.trim() === "") throw new InputError("text must not be blank");
+      if (new TextEncoder().encode(text).length > MAX_PROMPT_BYTES) {
+        throw new InputError("text is too long");
+      }
+    }
+    await this.acceptedNewer(
+      (rid) => requests.agentRewind(rid, session, prompt, restoreFiles, text),
+      session,
+    );
+  }
+
+  async configureThread(id: string, change: Partial<SettingsJson>): Promise<void> {
+    const session = MuxyBackend.threadId(id);
+    const current = (await this.threadInfo(session)).settings;
+    if (!current) throw this.updateNeeded("change a thread's settings");
+    const next: SettingsJson = { ...current, ...change };
+    const access = ACCESS_NUMBERS[next.access];
+    if (access === undefined) throw new InputError(`unknown access: ${String(next.access)}`);
+    await this.acceptedNewer(
+      (rid) =>
+        requests.agentConfigure(rid, session, {
+          model: next.model,
+          effort: next.effort,
+          fast: next.fast,
+          access,
+          plan: next.plan,
+        }),
+      session,
+    );
   }
 
   async interruptThread(id: string): Promise<void> {

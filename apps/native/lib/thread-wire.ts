@@ -34,8 +34,127 @@ export interface ThreadUsage {
   outputTokens: number;
 }
 
+/** An image sent with a prompt or queued with one; `hash` names it on the thread's image route. */
+export interface ThreadImageRef {
+  hash: string;
+  size: number;
+  width: number;
+  height: number;
+  thumbnailSize: number;
+}
+
+/** Where a prompt came from when the user didn't type it (another thread, a pull request). */
+export type PromptOrigin = "task" | "message" | "report" | "pullRequest" | "other";
+
+export interface ThreadRef {
+  /** Bare session id as the wire has it; the phone adds the machine prefix. */
+  id: string;
+  title: string;
+}
+
+export interface PromptFrom {
+  origin: PromptOrigin;
+  threads: ThreadRef[];
+}
+
+/** How the thread's agent runs: model, effort, access and plan mode. */
+export interface ThreadSettings {
+  model: string | null;
+  effort: string | null;
+  fast: boolean;
+  access: ThreadAccess;
+  plan: boolean;
+}
+
+export interface QueuedPrompt {
+  /** u64 on the wire: a string. */
+  id: string;
+  text: string;
+  images: ThreadImageRef[];
+}
+
+/** Prompts waiting for the running turn to end. */
+export interface ThreadQueue {
+  prompts: QueuedPrompt[];
+  paused: boolean;
+}
+
+export interface QuestionOption {
+  label: string;
+  description: string;
+}
+
+export interface ThreadQuestion {
+  header: string;
+  text: string;
+  options: QuestionOption[];
+  multiSelect: boolean;
+  allowText: boolean;
+}
+
+/** The agent asks the user one or more questions and waits for the answers. */
+export interface ThreadQuestionRequest {
+  id: string;
+  item?: string;
+  questions: ThreadQuestion[];
+}
+
+/** One answer per question, in order. */
+export interface QuestionAnswer {
+  selected: string[];
+  text?: string;
+}
+
+export interface BackgroundTask {
+  id: string;
+  tool: ThreadToolKind;
+  title: string;
+}
+
+/** What the agent runs in the background; a thread with any is not finished. */
+export interface ThreadBackground {
+  count: number;
+  tasks: BackgroundTask[];
+}
+
+export type HeldReason = "stopped" | "turns" | "serverDied" | "other";
+
+/** What other threads sent waits for the user ("Go on" lets it in). */
+export interface ThreadHeld {
+  reason: HeldReason;
+  waiting: number;
+}
+
+export interface ThreadPullRequest {
+  number: number;
+  /** https:// */
+  url: string;
+  watch: boolean;
+  /** `host/owner/name`, such as `github.com/acme/atur`; "" when absent. */
+  repository: string;
+}
+
+/** What a prompt's checkpoint allows: going back to before it, with its files. */
+export interface ThreadCheckpoint {
+  prompt: number;
+  files: boolean;
+  rewind: boolean;
+  fork: boolean;
+}
+
+export const EMPTY_QUEUE: ThreadQueue = { prompts: [], paused: false };
+export const NO_BACKGROUND: ThreadBackground = { count: 0, tasks: [] };
+
 export type ThreadEvent =
-  | { kind: "prompt"; text: string }
+  | {
+      kind: "prompt";
+      text: string;
+      images?: ThreadImageRef[];
+      /** Sent into a running turn. */
+      steer?: true;
+      /** Not typed by the user: another thread or a pull request sent it. */
+      from?: PromptFrom;
+    }
   | { kind: "ready"; agentSession: string | null }
   | { kind: "turnStarted" }
   | { kind: "textDelta"; item: string; text: string }
@@ -59,7 +178,22 @@ export type ThreadEvent =
   | { kind: "linked"; link: ThreadLink | null }
   /** An image the agent saw or showed (ATUR-13); its WebP comes from the thread's image route. */
   | { kind: "image"; item: string; hash: string; width: number; height: number }
-  | { kind: "unknown" };
+  | { kind: "configured"; settings: ThreadSettings }
+  | { kind: "queue"; queue: ThreadQueue }
+  | { kind: "questionRequested"; question: ThreadQuestionRequest }
+  | { kind: "questionResolved"; id: string; answered: boolean }
+  | { kind: "planProposed"; item: string; text: string }
+  | { kind: "compacted"; automatic: boolean; tokensBefore: number }
+  /** `resetsAt` Unix seconds, 0 = unknown. */
+  | { kind: "usageLimit"; reached: boolean; usedPercent: number; resetsAt: number }
+  | ({ kind: "checkpoint" } & ThreadCheckpoint)
+  /** Hides every record from the prompt with seq `to` up to (not including) this one. */
+  | { kind: "rewound"; to: number; files: boolean }
+  | { kind: "background"; background: ThreadBackground }
+  | { kind: "delegated"; thread: ThreadRef }
+  | { kind: "held"; held: ThreadHeld | null }
+  | { kind: "pullRequests"; pullRequests: ThreadPullRequest[] }
+  | { kind: "unknown"; index?: number };
 
 /** An image's name: the lowercase hex SHA-256 Atur Terminal stores it under. */
 export const IMAGE_HASH = /^[0-9a-f]{64}$/;
@@ -90,6 +224,19 @@ export interface ThreadSummary {
   title: string;
   state: ThreadState;
   live: boolean;
+  /** Tasks the agent runs in the background (0 when the bridge doesn't say). */
+  background: number;
+  /** The thread that started this one (machine-prefixed), if any. */
+  parent: string | null;
+  pullRequest: ThreadSummaryPullRequest | null;
+}
+
+export interface ThreadSummaryPullRequest {
+  number: number;
+  /** "open" | "draft" | "merged" | "closed" | "unknown". */
+  state: string;
+  /** "pending" | "passed" | "failed" | "skipped"; null without checks. */
+  checks: string | null;
 }
 
 export interface ThreadInfo {
@@ -102,6 +249,12 @@ export interface ThreadInfo {
   /** The terminal session the conversation was handed to; the thread takes no prompts meanwhile. */
   terminal: string | null;
   link: ThreadLink | null;
+  /** null from an older bridge. */
+  settings: ThreadSettings | null;
+  queue: ThreadQueue;
+  pendingQuestions: ThreadQuestionRequest[];
+  background: ThreadBackground;
+  held: ThreadHeld | null;
 }
 
 export interface ThreadProject {
@@ -112,10 +265,18 @@ export interface ThreadProject {
   home: boolean;
 }
 
+export interface ThreadModel {
+  id: string;
+  name: string;
+  default: boolean;
+}
+
 export interface ThreadAgentAvailability {
   agent: ThreadAgent;
   available: boolean;
   reason: string | null;
+  /** The models the agent offers; empty when the Terminal doesn't list them. */
+  models: ThreadModel[];
 }
 
 export interface ThreadMachine {
@@ -204,6 +365,148 @@ const TOOLS = ["command", "edit", "read", "search", "fetch", "mcp", "other"] as 
 const DECISIONS = ["allow", "allowSession", "deny", "denyStop"] as const;
 const CHANGES = ["add", "update", "delete"] as const;
 const OUTCOMES = ["completed", "interrupted", "failed"] as const;
+const ACCESS = ["ask", "edits", "full"] as const;
+const ORIGINS = ["task", "message", "report", "pullRequest", "other"] as const;
+const HELD_REASONS = ["stopped", "turns", "serverDied", "other"] as const;
+
+/** u64 ids may arrive as strings or (small) numbers; both become strings. */
+const idOf = (value: unknown): string | null =>
+  typeof value === "string" && value !== ""
+    ? value
+    : typeof value === "number" && Number.isFinite(value)
+      ? String(value)
+      : null;
+
+const list = <T>(value: unknown, parse: (item: unknown) => T | null): T[] =>
+  Array.isArray(value) ? value.map(parse).filter((item): item is T => item !== null) : [];
+
+export function parseImageRef(value: unknown): ThreadImageRef | null {
+  const i = obj(value);
+  if (!i || typeof i.hash !== "string" || !IMAGE_HASH.test(i.hash)) return null;
+  const width = num(i.width);
+  const height = num(i.height);
+  if (width <= 0 || height <= 0) return null;
+  return {
+    hash: i.hash,
+    size: num(i.size),
+    width,
+    height,
+    thumbnailSize: num(i.thumbnailSize),
+  };
+}
+
+function parseThreadRef(value: unknown): ThreadRef | null {
+  const t = obj(value);
+  const id = idOf(t?.id);
+  if (!t || id === null) return null;
+  return { id, title: str(t.title) };
+}
+
+function parseFrom(value: unknown): PromptFrom | undefined {
+  const f = obj(value);
+  if (!f) return undefined;
+  return { origin: oneOf(f.origin, ORIGINS, "other"), threads: list(f.threads, parseThreadRef) };
+}
+
+export function parseSettings(value: unknown): ThreadSettings | null {
+  const s = obj(value);
+  if (!s) return null;
+  return {
+    model: typeof s.model === "string" && s.model !== "" ? s.model : null,
+    effort: typeof s.effort === "string" && s.effort !== "" ? s.effort : null,
+    fast: s.fast === true,
+    access: oneOf(s.access, ACCESS, "ask"),
+    plan: s.plan === true,
+  };
+}
+
+function parseQueuedPrompt(value: unknown): QueuedPrompt | null {
+  const p = obj(value);
+  const id = idOf(p?.id);
+  if (!p || id === null) return null;
+  return { id, text: str(p.text), images: list(p.images, parseImageRef) };
+}
+
+/** A queue; absent or malformed = empty and running. */
+export function parseQueue(value: unknown): ThreadQueue {
+  const q = obj(value);
+  if (!q) return EMPTY_QUEUE;
+  return { prompts: list(q.prompts, parseQueuedPrompt), paused: q.paused === true };
+}
+
+function parseOption(value: unknown): QuestionOption | null {
+  const o = obj(value);
+  if (!o || typeof o.label !== "string") return null;
+  return { label: o.label, description: str(o.description) };
+}
+
+function parseQuestion(value: unknown): ThreadQuestion | null {
+  const q = obj(value);
+  if (!q) return null;
+  return {
+    header: str(q.header),
+    text: str(q.text),
+    options: list(q.options, parseOption),
+    multiSelect: q.multiSelect === true,
+    allowText: q.allowText === true,
+  };
+}
+
+export function parseQuestionRequest(value: unknown): ThreadQuestionRequest | null {
+  const r = obj(value);
+  const id = idOf(r?.id);
+  if (!r || id === null) return null;
+  const questions = list(r.questions, parseQuestion);
+  if (questions.length === 0) return null;
+  return {
+    id,
+    ...(typeof r.item === "string" && r.item !== "" ? { item: r.item } : {}),
+    questions,
+  };
+}
+
+function parseTask(value: unknown): BackgroundTask | null {
+  const t = obj(value);
+  const id = idOf(t?.id);
+  if (!t || id === null) return null;
+  return { id, tool: oneOf(t.tool ?? t.kind, TOOLS, "other"), title: str(t.title) };
+}
+
+export function parseBackground(value: unknown): ThreadBackground {
+  const b = obj(value);
+  if (!b) return NO_BACKGROUND;
+  const tasks = list(b.tasks, parseTask);
+  return { count: Math.max(num(b.count), tasks.length), tasks };
+}
+
+export function parseHeld(value: unknown): ThreadHeld | null {
+  const h = obj(value);
+  if (!h) return null;
+  return { reason: oneOf(h.reason, HELD_REASONS, "other"), waiting: num(h.waiting) };
+}
+
+function parsePullRequest(value: unknown): ThreadPullRequest | null {
+  const p = obj(value);
+  if (!p || typeof p.number !== "number" || !Number.isFinite(p.number)) return null;
+  if (typeof p.url !== "string" || !p.url.startsWith("https://")) return null;
+  return { number: p.number, url: p.url, watch: p.watch === true, repository: str(p.repository) };
+}
+
+function parseSummaryPullRequest(value: unknown): ThreadSummaryPullRequest | null {
+  const p = obj(value);
+  if (!p || typeof p.number !== "number" || !Number.isFinite(p.number)) return null;
+  return {
+    number: p.number,
+    state: str(p.state, "unknown"),
+    checks: typeof p.checks === "string" && p.checks !== "" ? p.checks : null,
+  };
+}
+
+function parseModel(value: unknown): ThreadModel | null {
+  const m = obj(value);
+  if (!m || typeof m.id !== "string" || m.id === "") return null;
+  return { id: m.id, name: str(m.name) || m.id, default: m.default === true };
+}
 
 export function parseApproval(value: unknown): ThreadApproval | null {
   const a = obj(value);
@@ -239,7 +542,17 @@ export function parseEvent(value: unknown): ThreadEvent {
   const item = str(e.item);
   const text = str(e.text);
   switch (e.kind) {
-    case "prompt":
+    case "prompt": {
+      const images = list(e.images, parseImageRef);
+      const from = parseFrom(e.from);
+      return {
+        kind: "prompt",
+        text,
+        ...(images.length > 0 ? { images } : {}),
+        ...(e.steer === true ? { steer: true as const } : {}),
+        ...(from ? { from } : {}),
+      };
+    }
     case "title":
     case "warning":
       return { kind: e.kind, text };
@@ -321,8 +634,63 @@ export function parseEvent(value: unknown): ThreadEvent {
       if (!IMAGE_HASH.test(hash) || width === null || height === null) return { kind: "unknown" };
       return { kind: "image", item, hash, width, height };
     }
+    case "configured": {
+      const settings = parseSettings(e.settings);
+      return settings ? { kind: "configured", settings } : { kind: "unknown" };
+    }
+    case "queue":
+      return { kind: "queue", queue: parseQueue(e.queue) };
+    case "questionRequested": {
+      const question = parseQuestionRequest(e.question);
+      return question ? { kind: "questionRequested", question } : { kind: "unknown" };
+    }
+    case "questionResolved": {
+      const id = idOf(e.id);
+      return id === null
+        ? { kind: "unknown" }
+        : { kind: "questionResolved", id, answered: e.answered === true };
+    }
+    case "planProposed":
+      return { kind: "planProposed", item, text };
+    case "compacted":
+      return {
+        kind: "compacted",
+        automatic: e.automatic === true,
+        tokensBefore: num(e.tokensBefore),
+      };
+    case "usageLimit":
+      return {
+        kind: "usageLimit",
+        reached: e.reached === true,
+        usedPercent: num(e.usedPercent),
+        resetsAt: num(e.resetsAt),
+      };
+    case "checkpoint":
+      if (typeof e.prompt !== "number") return { kind: "unknown" };
+      return {
+        kind: "checkpoint",
+        prompt: e.prompt,
+        files: e.files === true,
+        rewind: e.rewind === true,
+        fork: e.fork === true,
+      };
+    case "rewound":
+      if (typeof e.to !== "number") return { kind: "unknown" };
+      return { kind: "rewound", to: e.to, files: e.files === true };
+    case "background":
+      return { kind: "background", background: parseBackground(e.background) };
+    case "delegated": {
+      const thread = parseThreadRef(e.thread);
+      return thread ? { kind: "delegated", thread } : { kind: "unknown" };
+    }
+    case "held":
+      return { kind: "held", held: parseHeld(e.held) };
+    case "pullRequests":
+      return { kind: "pullRequests", pullRequests: list(e.pullRequests, parsePullRequest) };
     default:
-      return { kind: "unknown" };
+      return typeof e.index === "number"
+        ? { kind: "unknown", index: e.index }
+        : { kind: "unknown" };
   }
 }
 
@@ -342,8 +710,22 @@ export function parseRecord(value: unknown): ThreadRecord | null {
 }
 
 export function parseRecords(value: unknown): ThreadRecord[] {
-  if (!Array.isArray(value)) return [];
-  return value.map(parseRecord).filter((r): r is ThreadRecord => r !== null);
+  return list(value, parseRecord);
+}
+
+/**
+ * A thread id on the same machine as `threadId`: the wire names threads by
+ * their bare session id (`delegated`, `from`), the phone by "<machine>~<id>".
+ */
+export function siblingThreadId(threadId: string, bare: string): string {
+  if (bare.includes("~")) return bare;
+  const at = threadId.lastIndexOf("~");
+  return at < 0 ? bare : `${threadId.slice(0, at + 1)}${bare}`;
+}
+
+/** The bare session id of a machine-prefixed thread id. */
+export function threadSessionOf(threadId: string): string {
+  return threadId.slice(threadId.lastIndexOf("~") + 1);
 }
 
 export function parseInfo(value: unknown): ThreadInfo {
@@ -357,6 +739,11 @@ export function parseInfo(value: unknown): ThreadInfo {
     pending: parseApprovals(i.pending),
     terminal: typeof i.terminal === "string" && i.terminal !== "" ? i.terminal : null,
     link: parseLink(i.link),
+    settings: parseSettings(i.settings),
+    queue: parseQueue(i.queue),
+    pendingQuestions: list(i.pendingQuestions, parseQuestionRequest),
+    background: parseBackground(i.background),
+    held: parseHeld(i.held),
   };
 }
 
@@ -392,6 +779,9 @@ export function parseSummary(value: unknown): ThreadSummary | null {
     title: str(t.title),
     state: oneOf(t.state, STATES, "idle"),
     live: t.live === true,
+    background: num(t.background),
+    parent: typeof t.parent === "string" && t.parent !== "" ? t.parent : null,
+    pullRequest: parseSummaryPullRequest(t.pullRequest),
   };
 }
 
@@ -413,6 +803,7 @@ function parseAvailability(value: unknown): ThreadAgentAvailability | null {
     agent: oneOf(a.agent, AGENTS, "other"),
     available: a.available === true,
     reason: typeof a.reason === "string" && a.reason !== "" ? a.reason : null,
+    models: list(a.models, parseModel),
   };
 }
 

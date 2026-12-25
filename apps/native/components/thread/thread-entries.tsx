@@ -6,14 +6,22 @@ import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { AuthedImage } from "@/components/authed-image";
 import { MarkdownBody } from "@/components/markdown-view";
 import { DiffView } from "@/components/thread/diff-view";
-import { Mono, Text, type IconName } from "@/components/ui";
+import { Button, Mono, Text, type IconName } from "@/components/ui";
 import { threadImagePath } from "@/lib/thread-api";
-import { ANSWER_LABEL, threadToolIcon } from "@/lib/thread-meta";
+import {
+  ANSWER_LABEL,
+  promptFromLabel,
+  QUESTION_REPLY_LABEL,
+  threadToolIcon,
+  usageLimitText,
+} from "@/lib/thread-meta";
 import { diffStats, tailLines, type ThreadEntry } from "@/lib/thread-transcript";
-import type { ThreadFileChange } from "@/lib/thread-wire";
+import type { ThreadFileChange, ThreadImageRef } from "@/lib/thread-wire";
 
 /** Lines of a running tool's output shown without expanding it. */
 const RUNNING_TAIL = 4;
+/** Widest a prompt's image thumbnail is drawn, in points. */
+const PROMPT_THUMBNAIL = 120;
 
 type EntryOf<K extends ThreadEntry["kind"]> = Extract<ThreadEntry, { kind: K }>;
 
@@ -28,13 +36,104 @@ function Chevron({ open }: { open: boolean }) {
   );
 }
 
-function PromptBubble({ entry }: { entry: EntryOf<"prompt"> }) {
+/**
+ * A prompt: the user's own as a bubble on the right; one another thread or a
+ * pull request sent as a labelled card on the left. Its images show under it.
+ * A long press offers "Go back to here" when `onLongPress` is given.
+ */
+function PromptBubble({
+  entry,
+  threadId,
+  onLongPress,
+}: {
+  entry: EntryOf<"prompt">;
+  threadId: string;
+  onLongPress?: (entry: EntryOf<"prompt">) => void;
+}) {
+  const { theme } = useUnistyles();
+  const from = promptFromLabel(entry.from);
+  const images = entry.images ?? [];
+  const body = (
+    <>
+      {from ? (
+        <View style={styles.fromHead}>
+          <Ionicons
+            name={
+              entry.from?.origin === "pullRequest"
+                ? "git-pull-request-outline"
+                : "git-branch-outline"
+            }
+            size={13}
+            color={theme.colors.mutedForeground}
+          />
+          <Text style={styles.fromLabel} numberOfLines={1}>
+            {from}
+          </Text>
+        </View>
+      ) : null}
+      {entry.text ? (
+        <Text style={from ? styles.fromText : styles.userText} selectable={!onLongPress}>
+          {entry.text}
+        </Text>
+      ) : null}
+      {images.length > 0 ? (
+        <View style={styles.promptImages}>
+          {images.map((image) => (
+            <PromptImage key={image.hash} image={image} threadId={threadId} />
+          ))}
+        </View>
+      ) : null}
+      {entry.steer ? <Text style={styles.steer}>Sent into the running turn</Text> : null}
+    </>
+  );
+  const style = from ? styles.fromCard : styles.userBubble;
+  if (!onLongPress) {
+    return (
+      <View style={style} accessibilityLabel={from ? `${from}: ${entry.text}` : undefined}>
+        {body}
+      </View>
+    );
+  }
   return (
-    <View style={styles.userBubble}>
-      <Text style={styles.userText} selectable>
-        {entry.text}
-      </Text>
-    </View>
+    <Pressable
+      onLongPress={() => onLongPress(entry)}
+      delayLongPress={400}
+      accessibilityRole="button"
+      accessibilityLabel={from ? `${from}: ${entry.text}` : `Your message: ${entry.text}`}
+      accessibilityHint="Long press for options, such as going back to here"
+      accessibilityActions={[{ name: "longpress", label: "Options" }]}
+      onAccessibilityAction={(e) => {
+        if (e.nativeEvent.actionName === "longpress") onLongPress(entry);
+      }}
+      style={({ pressed }) => [style, pressed && styles.pressed]}
+    >
+      {body}
+    </Pressable>
+  );
+}
+
+/** A prompt's image as a small thumbnail; tapping opens it larger. */
+function PromptImage({ image, threadId }: { image: ThreadImageRef; threadId: string }) {
+  const [open, setOpen] = useState(false);
+  const { width: screenWidth } = useWindowDimensions();
+  const widest = open ? screenWidth * 0.75 : PROMPT_THUMBNAIL;
+  const width = Math.min(widest, image.width, (widest * 2 * image.width) / image.height);
+  const size = { width, height: (width * image.height) / image.width };
+  return (
+    <Pressable
+      accessibilityRole="imagebutton"
+      accessibilityLabel={`Attached image, ${image.width} by ${image.height}`}
+      accessibilityState={{ expanded: open }}
+      onPress={() => setOpen((v) => !v)}
+      style={styles.promptImage}
+    >
+      <AuthedImage
+        src={threadImagePath(threadId, image.hash, !open)}
+        style={size}
+        resizeMode="contain"
+        resizeMethod="resize"
+      />
+    </Pressable>
   );
 }
 
@@ -85,7 +184,7 @@ function Tool({ entry }: { entry: EntryOf<"tool"> }) {
         onPress={() => setOpen((v) => !v)}
         disabled={!output}
         accessibilityRole="button"
-        accessibilityLabel={`${entry.title || entry.tool}, ${status}`}
+        accessibilityLabel={`${entry.title || entry.tool}, ${status}${entry.approval ? `, ${ANSWER_LABEL[entry.approval].toLowerCase()}` : ""}`}
         accessibilityState={{ expanded: open }}
         style={styles.cardHead}
       >
@@ -106,6 +205,12 @@ function Tool({ entry }: { entry: EntryOf<"tool"> }) {
         ) : null}
         {output ? <Chevron open={open} /> : null}
       </Pressable>
+      {entry.approval ? (
+        <View style={styles.allowed}>
+          <Ionicons name="hand-left-outline" size={12} color={theme.colors.mutedForeground} />
+          <Text style={styles.allowedLabel}>{ANSWER_LABEL[entry.approval]}</Text>
+        </View>
+      ) : null}
       {output && (open || running) ? (
         <ScrollView horizontal nestedScrollEnabled style={styles.output}>
           <ScrollView nestedScrollEnabled style={open ? styles.outputTall : undefined}>
@@ -247,6 +352,110 @@ function Approval({ entry, highlight }: { entry: EntryOf<"approval">; highlight:
   );
 }
 
+/** A question the agent asked, once answered or skipped: a small line in the transcript. */
+function Question({ entry }: { entry: EntryOf<"question"> }) {
+  const { theme } = useUnistyles();
+  const first = entry.question.questions[0];
+  const text = first?.text || first?.header || "Question";
+  const more = entry.question.questions.length - 1;
+  const reply = QUESTION_REPLY_LABEL[entry.reply];
+  return (
+    <View style={styles.question} accessibilityLabel={`Question: ${text}, ${reply}`}>
+      <Ionicons
+        name="help-circle-outline"
+        size={14}
+        color={entry.reply === "waiting" ? theme.colors.needsYou : theme.colors.mutedForeground}
+      />
+      <Text style={styles.questionText} numberOfLines={2}>
+        {more > 0 ? `${text} (+${more} more)` : text}
+      </Text>
+      <Text
+        style={[
+          styles.questionReply,
+          entry.reply === "waiting" && { color: theme.colors.needsYou },
+        ]}
+      >
+        {reply}
+      </Text>
+    </View>
+  );
+}
+
+/** A plan the agent proposed; "Carry out the plan" on the newest one while in plan mode. */
+function Plan({
+  entry,
+  action,
+}: {
+  entry: EntryOf<"plan">;
+  action?: { busy: boolean; onPress: () => void } | null;
+}) {
+  const { theme } = useUnistyles();
+  if (!entry.text.trim()) return null;
+  return (
+    <View style={[styles.card, styles.plan]}>
+      <View style={styles.cardHead}>
+        <Ionicons name="list-outline" size={14} color={theme.colors.mutedForeground} />
+        <Text style={styles.cardTitle}>Plan</Text>
+      </View>
+      <View style={styles.planBody}>
+        <MarkdownBody source={entry.text} />
+      </View>
+      {action ? (
+        <View style={styles.planAction}>
+          <Button
+            label="Carry out the plan"
+            icon="play-outline"
+            loading={action.busy}
+            onPress={action.onPress}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/** The agent handed work to another thread: tapping opens it. */
+function Delegated({
+  entry,
+  onOpen,
+}: {
+  entry: EntryOf<"delegated">;
+  onOpen?: (bareId: string) => void;
+}) {
+  const { theme } = useUnistyles();
+  const title = entry.thread.title.trim() || "another thread";
+  return (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={`Delegated to ${title}. Opens that thread.`}
+      disabled={!onOpen}
+      onPress={() => onOpen?.(entry.thread.id)}
+      style={({ pressed }) => [styles.delegated, pressed && styles.pressed]}
+    >
+      <Ionicons name="git-branch-outline" size={14} color={theme.colors.mutedForeground} />
+      <Text style={styles.delegatedText} numberOfLines={1}>
+        Delegated to <Text style={styles.delegatedTitle}>{title}</Text>
+      </Text>
+      <Ionicons name="chevron-forward" size={14} color={theme.colors.mutedForeground} />
+    </Pressable>
+  );
+}
+
+function Limit({ entry }: { entry: EntryOf<"limit"> }) {
+  const { theme } = useUnistyles();
+  return (
+    <Text
+      style={[
+        styles.notice,
+        { color: entry.reached ? theme.colors.amber : theme.colors.mutedForeground },
+      ]}
+      selectable
+    >
+      {usageLimitText(entry)}
+    </Text>
+  );
+}
+
 function Notice({ entry }: { entry: EntryOf<"notice"> }) {
   const { theme } = useUnistyles();
   const color =
@@ -302,19 +511,38 @@ function ThreadImage({ entry, threadId }: { entry: EntryOf<"image">; threadId: s
 }
 
 /** One transcript entry; `highlight` marks the approval a notification pointed at. */
+export type PromptEntry = EntryOf<"prompt">;
+
 export const ThreadEntryRow = memo(function ThreadEntryRow({
   entry,
   threadId,
   highlight = false,
+  onPromptLongPress,
+  planAction,
+  onOpenThread,
 }: {
   entry: ThreadEntry;
   /** The thread's id, for reading its images. */
   threadId: string;
   highlight?: boolean;
+  /** For a prompt that offers options on a long press (going back to it). */
+  onPromptLongPress?: (entry: EntryOf<"prompt">) => void;
+  /** For the plan entry that may be carried out. */
+  planAction?: { busy: boolean; onPress: () => void } | null;
+  /** Opens a thread on the same machine by its bare session id. */
+  onOpenThread?: (bareId: string) => void;
 }) {
   switch (entry.kind) {
     case "prompt":
-      return <PromptBubble entry={entry} />;
+      return <PromptBubble entry={entry} threadId={threadId} onLongPress={onPromptLongPress} />;
+    case "question":
+      return <Question entry={entry} />;
+    case "plan":
+      return <Plan entry={entry} action={planAction} />;
+    case "delegated":
+      return <Delegated entry={entry} onOpen={onOpenThread} />;
+    case "limit":
+      return <Limit entry={entry} />;
     case "reply":
       return <Reply entry={entry} />;
     case "reasoning":
@@ -353,6 +581,85 @@ const styles = StyleSheet.create((theme) => ({
     paddingVertical: theme.spacing.sm,
   },
   userText: { fontSize: theme.fontSize.base, lineHeight: 22 },
+  pressed: { opacity: 0.7 },
+  fromCard: {
+    alignSelf: "flex-start",
+    maxWidth: "90%",
+    gap: theme.spacing.xs,
+    borderRadius: theme.radius.md,
+    borderWidth: 1,
+    borderColor: theme.colors.hairline,
+    borderStyle: "dashed",
+    paddingHorizontal: theme.spacing.md,
+    paddingVertical: theme.spacing.sm,
+  },
+  fromHead: { flexDirection: "row", alignItems: "center", gap: theme.spacing.xs },
+  fromLabel: {
+    flexShrink: 1,
+    fontSize: theme.fontSize.xs,
+    fontFamily: theme.fonts.bold,
+    color: theme.colors.mutedForeground,
+  },
+  fromText: { fontSize: theme.fontSize.sm, lineHeight: 20 },
+  promptImages: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: theme.spacing.xs,
+    marginTop: theme.spacing.xs,
+  },
+  promptImage: {
+    borderRadius: theme.radius.sm,
+    overflow: "hidden",
+    backgroundColor: theme.colors.card,
+  },
+  steer: {
+    marginTop: theme.spacing.xs,
+    fontSize: theme.fontSize.xs,
+    color: theme.colors.mutedForeground,
+  },
+  allowed: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing.xs,
+    paddingHorizontal: theme.spacing.md,
+    paddingBottom: theme.spacing.sm,
+    marginTop: -theme.spacing.xs,
+  },
+  allowedLabel: { fontSize: theme.fontSize.xs, color: theme.colors.mutedForeground },
+  question: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing.sm,
+    paddingHorizontal: theme.spacing.xs,
+  },
+  questionText: { flex: 1, fontSize: theme.fontSize.sm, color: theme.colors.mutedForeground },
+  questionReply: {
+    fontSize: theme.fontSize.xs,
+    fontFamily: theme.fonts.bold,
+    color: theme.colors.mutedForeground,
+  },
+  plan: { gap: 0 },
+  planBody: { paddingHorizontal: theme.spacing.md, paddingBottom: theme.spacing.md },
+  planAction: { paddingHorizontal: theme.spacing.md, paddingBottom: theme.spacing.md },
+  delegated: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing.xs,
+    alignSelf: "center",
+    maxWidth: "90%",
+    paddingHorizontal: theme.spacing.md,
+    paddingVertical: theme.spacing.xs,
+    borderRadius: theme.radius.pill,
+    borderWidth: 1,
+    borderColor: theme.colors.hairline,
+    backgroundColor: theme.colors.card,
+  },
+  delegatedText: {
+    flexShrink: 1,
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.mutedForeground,
+  },
+  delegatedTitle: { fontFamily: theme.fonts.bold, color: theme.colors.foreground },
   reply: { paddingHorizontal: theme.spacing.xs },
   inlineHead: {
     flexDirection: "row",

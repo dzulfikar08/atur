@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { lexer, type Token, type Tokens } from "marked";
-import { Fragment, useMemo, type ReactNode } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { Linking, ScrollView, View } from "react-native";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 
@@ -148,11 +148,22 @@ function List({ list }: { list: Tokens.List }) {
   );
 }
 
+/**
+ * A table: columns of at least `cell.minWidth`, stretched to the full width when they fit in it,
+ * scrolling sideways when they don't.
+ */
 function Table({ table }: { table: Tokens.Table }) {
   const rows = [table.header, ...table.rows];
+  const [width, setWidth] = useState(0);
   return (
-    <ScrollView horizontal style={styles.table} nestedScrollEnabled>
-      <View>
+    <ScrollView
+      horizontal
+      style={styles.table}
+      nestedScrollEnabled
+      onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
+    >
+      {/* Less the table's 1-point border on each side, so a fitting table doesn't scroll. */}
+      <View style={width > 0 ? { minWidth: width - 2 } : undefined}>
         {rows.map((cells, r) => (
           <View key={r} style={styles.tableRow}>
             {cells.map((cell, c) => (
@@ -301,7 +312,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   tableRow: { flexDirection: "row" },
   cell: {
-    width: 140,
+    flexGrow: 1,
+    flexShrink: 0,
+    flexBasis: 140,
+    minWidth: 140,
     padding: theme.spacing.sm,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: theme.colors.hairline,

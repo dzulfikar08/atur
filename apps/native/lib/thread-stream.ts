@@ -7,8 +7,15 @@ import type { ThreadEntry } from "@/lib/thread-transcript";
 import {
   parseFrame,
   type ThreadApproval,
+  type ThreadBackground,
+  type ThreadCheckpoint,
+  type ThreadHeld,
   type ThreadInfo,
   type ThreadLink,
+  type ThreadPullRequest,
+  type ThreadQuestionRequest,
+  type ThreadQueue,
+  type ThreadSettings,
   type ThreadState,
 } from "@/lib/thread-wire";
 
@@ -31,6 +38,17 @@ export interface ThreadStream {
   terminal: string | null;
   /** The issue the thread works on. */
   link: ThreadLink | null;
+  /** Questions waiting for an answer, oldest first. */
+  questions: readonly ThreadQuestionRequest[];
+  /** Prompts waiting for the running turn. */
+  queue: ThreadQueue;
+  background: ThreadBackground;
+  held: ThreadHeld | null;
+  /** null from an older bridge. */
+  settings: ThreadSettings | null;
+  pullRequests: readonly ThreadPullRequest[];
+  /** What the checkpoint of the prompt with this seq allows. */
+  checkpoint: (prompt: number) => ThreadCheckpoint | null;
   /** The last `error` frame, cleared by the next `opened`. */
   error: string | null;
   closedReason: string | null;
@@ -158,6 +176,10 @@ export function useThreadStream(threadId: string): ThreadStream {
     (id: string) => session.transcript.approvalIndex(id),
     [session],
   );
+  const checkpoint = useCallback(
+    (prompt: number) => session.transcript.checkpoint(prompt),
+    [session],
+  );
 
   const { transcript, info } = session;
   return {
@@ -169,6 +191,13 @@ export function useThreadStream(threadId: string): ThreadStream {
     title: transcript.title ?? (info?.title || null),
     terminal: transcript.terminal,
     link: transcript.link,
+    questions: transcript.questions,
+    queue: transcript.queue,
+    background: transcript.background,
+    held: transcript.held,
+    settings: transcript.settings,
+    pullRequests: transcript.pullRequests,
+    checkpoint,
     error: session.error,
     closedReason: session.closedReason,
     moreBefore: session.moreBefore,

@@ -1081,6 +1081,7 @@ export async function recordThreadEvent(
     agent?: string | null;
     title?: string | null;
     approval_title?: string | null;
+    question_text?: string | null;
     turn_seq?: number | null;
   },
   get: BridgeGet,
@@ -1093,7 +1094,7 @@ export async function recordThreadEvent(
       owner,
       agent: event.agent,
       title: event.title,
-      detail: event.status === "blocked" ? event.approval_title : null,
+      detail: event.status === "blocked" ? (event.approval_title ?? event.question_text) : null,
       thread: {
         turnSeq: event.status === "done" ? (event.turn_seq ?? null) : null,
         fetchTurn: (before) => fetchTurnReport(get, event.thread_id, before),

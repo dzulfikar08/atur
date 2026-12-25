@@ -1,7 +1,21 @@
 import { describe, expect, test } from "bun:test";
 
-import { diffLine, diffLines, diffStats, tailLines, ThreadTranscript } from "./thread-transcript";
-import type { ThreadApproval, ThreadEvent, ThreadRecord } from "./thread-wire";
+import {
+  diffLine,
+  diffLines,
+  diffStats,
+  lastPlanId,
+  screenEntries,
+  tailLines,
+  ThreadTranscript,
+  visibleRecords,
+} from "./thread-transcript";
+import type {
+  ThreadApproval,
+  ThreadEvent,
+  ThreadQuestionRequest,
+  ThreadRecord,
+} from "./thread-wire";
 
 function records(events: ThreadEvent[], from = 1): ThreadRecord[] {
   return events.map((event, at) => ({ seq: from + at, time: 0, event }));
@@ -56,8 +70,17 @@ describe("ThreadTranscript", () => {
       { kind: "prompt", id: "1", text: "fix" },
       { kind: "reasoning", id: "3", text: "hm" },
       { kind: "reply", id: "4", text: "Hello!" },
-      { kind: "tool", id: "6", tool: "command", title: "make", output: "ok\n", ok: true },
-      { kind: "approval", id: "7", approval, answer: "allow" },
+      // The allowed approval folds into its tool's row.
+      {
+        kind: "tool",
+        id: "6",
+        tool: "command",
+        title: "make",
+        output: "ok\n",
+        ok: true,
+        approval: "allow",
+      },
+      { kind: "approval", id: "7", approval, answer: "allow", folded: true },
       { kind: "diff", id: "11", diff: "+a\n+b" },
     ]);
     expect(t.approvalIndex("p1")).toBe(4);
@@ -307,6 +330,326 @@ describe("terminal hand-off and issue link (ATUR-10/11)", () => {
     t.prepend(records([{ kind: "prompt", text: "go" }], 1));
     expect(t.terminal).toBe("9");
     expect(t.link).toEqual(link);
+  });
+});
+
+const question: ThreadQuestionRequest = {
+  id: "q1",
+  questions: [
+    {
+      header: "Theme",
+      text: "Light or dark?",
+      options: [
+        { label: "Light", description: "" },
+        { label: "Dark", description: "" },
+      ],
+      multiSelect: false,
+      allowText: false,
+    },
+  ],
+};
+
+describe("questions", () => {
+  test("a question blocks, waits and stays as a small entry once answered", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        { kind: "prompt", text: "ask me" },
+        { kind: "turnStarted" },
+        { kind: "questionRequested", question },
+      ]),
+    );
+    expect(t.state).toBe("blocked");
+    expect(t.questions).toEqual([question]);
+    expect(t.entries[1]).toEqual({ kind: "question", id: "3", question, reply: "waiting" });
+    // Answered on the computer: gone from the phone's waiting questions too.
+    t.apply(records([{ kind: "questionResolved", id: "q1", answered: true }], 4));
+    expect(t.questions).toEqual([]);
+    expect(t.state).toBe("working");
+    expect(t.entries[1]).toMatchObject({ reply: "answered" });
+    t.apply(
+      records(
+        [
+          { kind: "questionRequested", question: { ...question, id: "q2" } },
+          { kind: "questionResolved", id: "q2", answered: false },
+        ],
+        5,
+      ),
+    );
+    expect(t.entries[2]).toMatchObject({ reply: "skipped" });
+  });
+
+  test("a turn that ends with a question waiting stays blocked", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        { kind: "turnStarted" },
+        { kind: "questionRequested", question },
+        { kind: "turnFinished", outcome: "completed" },
+      ]),
+    );
+    expect(t.state).toBe("blocked");
+  });
+
+  test("questions, queue, background and held from the snapshot survive an older page", () => {
+    const t = new ThreadTranscript();
+    t.apply(records([{ kind: "textDelta", item: "a", text: "x" }], 10));
+    const queue = { prompts: [{ id: "1", text: "later", images: [] }], paused: false };
+    const background = { count: 1, tasks: [{ id: "b", tool: "command" as const, title: "dev" }] };
+    const held = { reason: "turns" as const, waiting: 2 };
+    const settings = {
+      model: "opus",
+      effort: null,
+      fast: false,
+      access: "ask" as const,
+      plan: true,
+    };
+    t.setSnapshot({
+      state: "blocked",
+      title: "",
+      pending: [],
+      pendingQuestions: [question],
+      queue,
+      background,
+      held,
+      settings,
+    });
+    expect(t.questions).toEqual([question]);
+    // Events after the snapshot update them.
+    const queue2 = { prompts: [], paused: true };
+    t.apply(records([{ kind: "queue", queue: queue2 }], 11));
+    expect(t.queue).toEqual(queue2);
+    const questions = t.questions;
+    t.prepend(
+      records(
+        [
+          { kind: "prompt", text: "go" },
+          // Older than the snapshot: the snapshot wins.
+          { kind: "background", background: { count: 0, tasks: [] } },
+          { kind: "held", held: null },
+        ],
+        1,
+      ),
+    );
+    expect(t.entries[0]).toMatchObject({ kind: "prompt", text: "go" });
+    expect(t.questions).toBe(questions);
+    expect(t.queue).toEqual(queue2);
+    expect(t.background).toEqual(background);
+    expect(t.held).toEqual(held);
+    expect(t.settings).toEqual(settings);
+    expect(t.state).toBe("blocked");
+    // A question the computer answered after the snapshot goes, page or not.
+    t.apply(records([{ kind: "questionResolved", id: "q1", answered: true }], 12));
+    expect(t.questions).toEqual([]);
+    t.prepend(records([{ kind: "prompt", text: "first" }], 0));
+    expect(t.questions).toEqual([]);
+  });
+});
+
+describe("rewind", () => {
+  const turn = (text: string): ThreadEvent[] => [
+    { kind: "prompt", text },
+    { kind: "turnStarted" },
+    { kind: "textDelta", item: "a", text: `re ${text}` },
+    { kind: "turnFinished", outcome: "completed" },
+  ];
+
+  test("hides the records from the prompt on, live", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        ...turn("one"),
+        { kind: "checkpoint", prompt: 1, files: true, rewind: true, fork: false },
+        ...turn("two"),
+        { kind: "checkpoint", prompt: 6, files: false, rewind: true, fork: false },
+      ]),
+    );
+    expect(t.checkpoint(6)).toMatchObject({ rewind: true });
+    const first = t.apply(records([{ kind: "rewound", to: 6, files: false }], 11));
+    expect(first).toBe(0);
+    expect(
+      t.entries.map((e) => (e.kind === "notice" ? "notice" : (e as { text: string }).text)),
+    ).toEqual(["one", "re one", "notice"]);
+    // What was hidden can't be gone back to any more.
+    expect(t.checkpoint(6)).toBeNull();
+    expect(t.checkpoint(1)).toMatchObject({ files: true });
+    // Later records add as usual.
+    t.apply(records(turn("three"), 12));
+    expect(t.entries.map((e) => e.id)).toEqual(["1", "3", "11", "12", "14"]);
+  });
+
+  test("holds when an older page brings records it hides", () => {
+    const t = new ThreadTranscript();
+    // Held: the second turn's tail and the rewind.
+    t.apply(records([{ kind: "textDelta", item: "a", text: "tail" }], 7));
+    t.apply(records([{ kind: "rewound", to: 5, files: true }], 11));
+    expect(t.entries.map((e) => e.kind)).toEqual(["notice"]);
+    t.prepend(records([...turn("one"), ...turn("two")]));
+    expect(t.entries.map((e) => e.id)).toEqual(["1", "3", "11"]);
+    expect(t.entries.at(-1)).toMatchObject({ text: expect.stringContaining("Files restored") });
+  });
+
+  test("a restart that drops the rewind shows the records again", () => {
+    const t = new ThreadTranscript();
+    t.apply(records([...turn("one"), ...turn("two"), { kind: "rewound", to: 5, files: false }]));
+    expect(t.entries.map((e) => e.id)).toEqual(["1", "3", "9"]);
+    t.restart(9);
+    expect(t.entries.map((e) => e.id)).toEqual(["1", "3", "5", "7"]);
+    // And the stream's replacement records hide them again.
+    t.apply(records([{ kind: "rewound", to: 5, files: false }], 10));
+    expect(t.entries.map((e) => e.id)).toEqual(["1", "3", "10"]);
+  });
+
+  test("visibleRecords keeps the rewind's own record", () => {
+    const all = records([...turn("one"), { kind: "rewound", to: 2, files: false }]);
+    expect(visibleRecords(all).map((r) => r.seq)).toEqual([1, 5]);
+    const none = records(turn("one"));
+    expect(visibleRecords(none)).toBe(none);
+  });
+});
+
+describe("approvals on screen", () => {
+  test("an approval allowed before its tool shows folds once the tool starts", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        { kind: "approvalRequested", approval },
+        { kind: "approvalResolved", id: "p1", decision: "allowSession" },
+        { kind: "toolStarted", item: "t", tool: "command", title: "make" },
+      ]),
+    );
+    expect(t.entries).toEqual([
+      { kind: "approval", id: "1", approval, answer: "allowSession", folded: true },
+      {
+        kind: "tool",
+        id: "3",
+        tool: "command",
+        title: "make",
+        output: "",
+        ok: null,
+        approval: "allowSession",
+      },
+    ]);
+  });
+
+  test("a denied approval stays its own row", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        { kind: "toolStarted", item: "t", tool: "command", title: "make" },
+        { kind: "approvalRequested", approval },
+        { kind: "approvalResolved", id: "p1", decision: "deny" },
+      ]),
+    );
+    expect(t.entries[1]).toEqual({ kind: "approval", id: "2", approval, answer: "deny" });
+    expect(t.entries[0]).not.toHaveProperty("approval");
+  });
+
+  test("the screen leaves out folded approvals and what the bar and card show", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        { kind: "toolStarted", item: "t", tool: "command", title: "make" },
+        { kind: "approvalRequested", approval },
+        { kind: "questionRequested", question },
+      ]),
+    );
+    const none = screenEntries(t.entries, { approval: null, questions: new Set() });
+    expect(none).toBe(t.entries);
+    const shown = screenEntries(t.entries, { approval: "p1", questions: new Set(["q1"]) });
+    expect(shown.map((e) => e.kind)).toEqual(["tool"]);
+    t.apply(
+      records(
+        [
+          { kind: "approvalResolved", id: "p1", decision: "allow" },
+          { kind: "questionResolved", id: "q1", answered: true },
+        ],
+        4,
+      ),
+    );
+    // Answered: the question stays as a small entry, the approval folds into the tool row.
+    expect(
+      screenEntries(t.entries, { approval: null, questions: new Set(["q1"]) }).map((e) => e.kind),
+    ).toEqual(["tool", "question"]);
+  });
+});
+
+describe("plans, notices and prompts from elsewhere", () => {
+  test("a plan is replaced per item; the newest is the one to carry out", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        { kind: "planProposed", item: "p", text: "1. a" },
+        { kind: "planProposed", item: "p", text: "1. a\n2. b" },
+        { kind: "turnFinished", outcome: "completed" },
+        { kind: "planProposed", item: "p", text: "again" },
+      ]),
+    );
+    expect(t.entries).toEqual([
+      { kind: "plan", id: "1", item: "p", text: "1. a\n2. b" },
+      { kind: "plan", id: "4", item: "p", text: "again" },
+    ]);
+    expect(lastPlanId(t.entries)).toBe("4");
+    expect(lastPlanId([])).toBeNull();
+  });
+
+  test("compacted, usage limit (once until the user writes), delegated and configured", () => {
+    const t = new ThreadTranscript();
+    t.apply(
+      records([
+        { kind: "compacted", automatic: true, tokensBefore: 100 },
+        { kind: "usageLimit", reached: true, usedPercent: 100, resetsAt: 50 },
+        { kind: "usageLimit", reached: true, usedPercent: 100, resetsAt: 50 },
+        { kind: "usageLimit", reached: true, usedPercent: 100, resetsAt: 0 },
+        { kind: "delegated", thread: { id: "77", title: "Child" } },
+        {
+          kind: "configured",
+          settings: { model: "opus", effort: "high", fast: true, access: "ask", plan: true },
+        },
+        { kind: "prompt", text: "again" },
+        { kind: "usageLimit", reached: true, usedPercent: 100, resetsAt: 50 },
+      ]),
+    );
+    expect(t.entries.map((e) => e.kind)).toEqual([
+      "notice",
+      "limit",
+      "delegated",
+      "notice",
+      "prompt",
+      "limit",
+    ]);
+    expect(t.entries[3]).toMatchObject({ text: "Now using opus · high · fast · plan mode" });
+    expect(t.settings?.plan).toBe(true);
+  });
+
+  test("background, held and pull requests follow their events", () => {
+    const t = new ThreadTranscript();
+    const pr = {
+      number: 3,
+      url: "https://github.com/o/r/pull/3",
+      watch: false,
+      repository: "github.com/o/r",
+    };
+    t.apply(
+      records([
+        { kind: "background", background: { count: 2, tasks: [] } },
+        { kind: "held", held: { reason: "stopped", waiting: 1 } },
+        { kind: "pullRequests", pullRequests: [pr] },
+      ]),
+    );
+    expect(t.background.count).toBe(2);
+    expect(t.held).toEqual({ reason: "stopped", waiting: 1 });
+    expect(t.pullRequests).toEqual([pr]);
+    t.apply(records([{ kind: "exited", code: 0 }], 4));
+    expect(t.background.count).toBe(0);
+    expect(t.entries).toEqual([]);
+  });
+
+  test("a prompt keeps its images, steer and origin", () => {
+    const t = new ThreadTranscript();
+    const from = { origin: "task" as const, threads: [{ id: "4", title: "Parent" }] };
+    t.apply(records([{ kind: "prompt", text: "do it", steer: true, from }]));
+    expect(t.entries[0]).toEqual({ kind: "prompt", id: "1", text: "do it", steer: true, from });
   });
 });
 

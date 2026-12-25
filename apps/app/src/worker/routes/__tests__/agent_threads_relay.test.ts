@@ -97,6 +97,34 @@ describe.skipIf(!sqliteSupported)("agent thread routes", () => {
       expect(relay.requests.some((r) => r.machineId === offline.id)).toBe(false);
     });
 
+    it("bridge 0.6.0's parent is prefixed like the id; the rest passes through", async () => {
+      relay.online = { [mine.id]: online };
+      const extra = { background: 2, pullRequest: { number: 12, state: "open", checks: null } };
+      relay.respond = () =>
+        json(200, {
+          supported: true,
+          threads: [
+            { id: "12", parent: "9", ...extra },
+            { id: "9", parent: null, background: 0, pullRequest: null },
+            { id: "8" },
+          ],
+          projects: [],
+          agents: [{ agent: "claude", available: true, reason: null, models: [{ id: "m" }] }],
+        });
+      const body = (await (await call("/api/threads")).json()) as {
+        threads: unknown[];
+        machines: { agents: unknown[] }[];
+      };
+      expect(body.threads).toEqual([
+        { id: `${mine.id}~12`, parent: `${mine.id}~9`, ...extra },
+        { id: `${mine.id}~9`, parent: null, background: 0, pullRequest: null },
+        { id: `${mine.id}~8` },
+      ]);
+      expect(body.machines[0]?.agents).toEqual([
+        { agent: "claude", available: true, reason: null, models: [{ id: "m" }] },
+      ]);
+    });
+
     it("is empty without machines, and survives a relay that throws", async () => {
       await machines.revoke(t.db, "me", mine.id);
       expect(await (await call("/api/threads")).json()).toEqual({ threads: [], machines: [] });
@@ -378,6 +406,65 @@ describe.skipIf(!sqliteSupported)("agent thread routes", () => {
       );
     });
 
+    it("question, queue, resume, rewind and settings pass the body through and are audited", async () => {
+      relay.respond = () => json(200, { ok: true });
+      const sent = [
+        ["question", { question: "q1", answers: [{ selected: ["SQLite"], text: "and tests" }] }],
+        ["question", { question: "q2", answers: null }],
+        ["queue", { id: "18446744073709551615", action: "sendNow" }],
+        ["resume", {}],
+        ["rewind", { prompt: 12, restore_files: true, text: "Use a cookie instead" }],
+        ["settings", { model: null, plan: false, access: "edits" }],
+        ["prompt", { text: "now", steer: true }],
+      ] as const;
+      for (const [action, body] of sent) {
+        const res = await post(`/api/threads/${id()}/${action}`, body);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ ok: true });
+      }
+      expect(relay.requests.map((r) => [r.req.path, bodyOf(r.req)])).toEqual(
+        sent.map(([action, body]) => [`/threads/12/${action}`, body]),
+      );
+      const thread = `${mine.id}~12`;
+      expect((await audit()).map((r) => r.paneId).sort()).toEqual(
+        [
+          `thread-question:${thread} question=q1 answer=answered`,
+          `thread-question:${thread} question=q2 answer=declined`,
+          `thread-queue:${thread} id=18446744073709551615 action=sendNow`,
+          `thread-resume:${thread}`,
+          `thread-rewind:${thread} prompt=12 files=true text=yes`,
+          `thread-settings:${thread} model=default access=edits plan=false`,
+          `thread-prompt:${thread}`,
+        ].sort(),
+      );
+    });
+
+    it("a bridge before 0.6.0 gets 501 'Update atur-bridge'; a thread's own 404 and 409 pass", async () => {
+      relay.respond = () => json(404, { error: "not found" });
+      for (const action of ["question", "queue", "resume", "rewind", "settings"]) {
+        const res = await post(`/api/threads/${id()}/${action}`, {});
+        expect(res.status).toBe(501);
+        expect(await res.json()).toEqual({ error: "Update atur-bridge on your computer" });
+      }
+      // The older routes keep their message.
+      const prompt = await post(`/api/threads/${id()}/prompt`, { text: "x" });
+      expect(await prompt.json()).toEqual({
+        error: "this bridge is too old for agent threads; update atur-bridge",
+      });
+      relay.respond = () => json(404, { error: "unknown session 12" });
+      expect((await post(`/api/threads/${id()}/resume`)).status).toBe(404);
+      relay.respond = () =>
+        json(501, { error: "Atur Terminal 2.2.0 can't do this yet: update Atur Terminal" });
+      const old = await post(`/api/threads/${id()}/resume`);
+      expect(old.status).toBe(501);
+      expect(await old.json()).toEqual({
+        error: "Atur Terminal 2.2.0 can't do this yet: update Atur Terminal",
+      });
+      relay.respond = () => json(400, { error: "refused while the agent works" });
+      expect((await post(`/api/threads/${id()}/rewind`, { prompt: 3 })).status).toBe(400);
+      expect(await audit()).toEqual([]);
+    });
+
     it("an API key can read and stop threads but not start, prompt or answer them", async () => {
       const id = encodeURIComponent(`${mine.id}~12`);
       relay.respond = () => json(200, { ok: true, records: [], moreBefore: false });
@@ -391,6 +478,11 @@ describe.skipIf(!sqliteSupported)("agent thread routes", () => {
           ["/api/threads", { machine: mine.id, agent: "codex", access: "full", prompt: "hi" }],
           [`/api/threads/${id}/prompt`, { text: "hi" }],
           [`/api/threads/${id}/answer`, { approval: "a1", decision: "allow" }],
+          [`/api/threads/${id}/question`, { question: "q1", answers: null }],
+          [`/api/threads/${id}/queue`, { id: "3", action: "remove" }],
+          [`/api/threads/${id}/resume`, {}],
+          [`/api/threads/${id}/rewind`, { prompt: 3 }],
+          [`/api/threads/${id}/settings`, { plan: false }],
         ] as const) {
           const res = await call(path, {
             method: "POST",
@@ -501,6 +593,41 @@ describe("thread push", () => {
       channelId: "agents",
       data: { type: "thread", thread_id: "m1~12", status: "done" },
     });
+  });
+
+  it("a thread blocked on a question shows its text, without approval actions", () => {
+    const question = threadEventSchema.parse({
+      type: "thread",
+      thread_id: "m1~12",
+      status: "blocked",
+      agent: "claude",
+      title: "Pick a database",
+      approval_id: null,
+      approval_title: null,
+      question_id: "q1",
+      question_text: `Which database should the service use? ${"x".repeat(400)}`,
+    });
+    expect(question.question_text).toHaveLength(300);
+    const message = threadPushMessage(question, "Laptop");
+    expect(message).toEqual({
+      title: "Pick a database",
+      body: `${question.question_text} · Laptop`,
+      sound: "default",
+      priority: "high",
+      channelId: "agents",
+      data: { type: "thread", thread_id: "m1~12", status: "blocked", question_id: "q1" },
+    });
+    // No text: a plain line. An approval waiting too wins.
+    expect(threadPushMessage({ ...question, question_text: null }, "Laptop").body).toBe(
+      "Has a question for you · Laptop",
+    );
+    const both = threadPushMessage({ ...event, question_id: "q1", question_text: "Which?" }, "L");
+    expect(both).toMatchObject({ body: "Approve? cargo test · L", categoryId: "thread-approval" });
+    expect(both.data).not.toHaveProperty("question_id");
+    // A bridge before 0.6.0 sends neither field.
+    expect(
+      threadEventSchema.parse({ type: "thread", thread_id: "1", status: "blocked" }),
+    ).not.toHaveProperty("question_id");
   });
 
   it("the schema takes the bridge's event and refuses a pane event", () => {

@@ -8,17 +8,21 @@ import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { openThread, useThreadCreate } from "@/components/thread/thread-create";
 import { ListGroup, Mono, SectionTitle, Text } from "@/components/ui";
 import { threadApi, type ThreadSummary } from "@/lib/thread-api";
-import { AGENT_LABEL, sortThreads, STATE_LABEL, threadTitle } from "@/lib/thread-meta";
+import { AGENT_LABEL, sortThreads, threadStatusLabel, threadTitle } from "@/lib/thread-meta";
 
 function ThreadRow({ thread }: { thread: ThreadSummary }) {
   const { theme } = useUnistyles();
-  const color = {
-    blocked: theme.colors.urgent,
-    working: theme.colors.started,
-    done: theme.colors.completed,
-    idle: theme.colors.cancelled,
-  }[thread.state];
-  const status = STATE_LABEL[thread.state];
+  // Background tasks keep a finished thread at work.
+  const background = thread.background > 0 && (thread.state === "done" || thread.state === "idle");
+  const color = background
+    ? theme.colors.started
+    : {
+        blocked: theme.colors.urgent,
+        working: theme.colors.started,
+        done: theme.colors.completed,
+        idle: theme.colors.cancelled,
+      }[thread.state];
+  const status = threadStatusLabel(thread.state, thread.background);
   const title = threadTitle(thread);
   const detail = [AGENT_LABEL[thread.agent], thread.projectName].filter(Boolean).join(" · ");
   return (
@@ -35,7 +39,12 @@ function ThreadRow({ thread }: { thread: ThreadSummary }) {
         </Text>
         <Mono numberOfLines={1}>{detail}</Mono>
       </View>
-      <Text style={[styles.status, thread.state !== "idle" && { color }]}>{status}</Text>
+      <Text
+        style={[styles.status, (background || thread.state !== "idle") && { color }]}
+        numberOfLines={1}
+      >
+        {status}
+      </Text>
     </Pressable>
   );
 }
@@ -117,6 +126,7 @@ const styles = StyleSheet.create((theme) => ({
   body: { flex: 1, gap: 2 },
   title: { fontSize: theme.fontSize.base, fontFamily: theme.fonts.bold },
   status: {
+    maxWidth: "45%",
     fontSize: theme.fontSize.xs,
     fontFamily: theme.fonts.mono,
     color: theme.colors.mutedForeground,

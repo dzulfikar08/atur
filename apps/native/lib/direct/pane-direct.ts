@@ -1,4 +1,5 @@
 import type { DirectLink, DirectManager } from "@/lib/direct/manager";
+import { isThreadRefusal, THREAD_SESSION_TEXT } from "@/lib/direct/session-meta";
 import { DirectError, type DirectEvent } from "@/modules/atur-direct/src/types";
 
 // One open terminal pane on the direct road: attaches the session on the manager's live
@@ -106,9 +107,9 @@ export function openDirectPane(
         if (closed || link !== current) return;
         // A dropped link is the manager's to report (through its snapshot), not an attach failure.
         if (error instanceof DirectError && error.code === "Disconnected") return;
-        handlers.onFailed?.(
-          error instanceof DirectError ? error.reason || error.code : "attach failed",
-        );
+        const reason = error instanceof DirectError ? error.reason || error.code : "attach failed";
+        // The computer refuses to attach an agent thread as a terminal: say where it opens.
+        handlers.onFailed?.(isThreadRefusal(reason) ? THREAD_SESSION_TEXT : reason);
       });
   };
 

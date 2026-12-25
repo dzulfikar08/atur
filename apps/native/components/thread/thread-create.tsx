@@ -24,7 +24,7 @@ import {
   type ThreadAgent,
   type ThreadMachine,
 } from "@/lib/thread-api";
-import { ACCESS_OPTIONS, AGENT_LABEL } from "@/lib/thread-meta";
+import { ACCESS_OPTIONS, AGENT_LABEL, modelChoices } from "@/lib/thread-meta";
 
 export function openThread(threadId: string, approval?: string) {
   router.push({
@@ -108,6 +108,8 @@ function ThreadForm({
   const [projectPick, setProjectPick] = useState<string | null>(null);
   const [access, setAccess] = useState<ThreadAccess>("ask");
   const [model, setModel] = useState("");
+  /** A model picked from the agent's list; null = the agent's default. */
+  const [modelPick, setModelPick] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
 
   // Picks that don't exist on the chosen machine fall back to its first available ones.
@@ -115,6 +117,10 @@ function ThreadForm({
   const agent = available.find((a) => a.agent === agentPick)?.agent ?? available[0]?.agent ?? null;
   // No pick (or one from another machine) leaves `project` out: the server opens its Home project.
   const project = machine?.projects.find((p) => p.id === projectPick) ?? null;
+  // The Terminal lists the agent's models: pick one (a pick from another agent counts as none).
+  const models = machine?.agents.find((a) => a.agent === agent)?.models ?? [];
+  const pickedModel = models.some((m) => m.id === modelPick) ? modelPick : null;
+  const chosenModel = models.length > 0 ? (pickedModel ?? undefined) : model.trim() || undefined;
 
   const create = useMutation({
     mutationFn: () =>
@@ -122,7 +128,7 @@ function ThreadForm({
         machine: machine!.machine,
         project: project?.id,
         agent: agent!,
-        model: model.trim() || undefined,
+        model: chosenModel,
         access,
         prompt: issue ? prompt.trim() : prompt,
         ...(issue ? { issue: issue.id, issue_updated_at: issue.updatedAt } : {}),
@@ -235,14 +241,30 @@ function ThreadForm({
         {accessHint ? <Text style={styles.hint}>{accessHint}</Text> : null}
       </View>
 
-      <Input
-        label="Model (optional)"
-        placeholder="The agent's default"
-        value={model}
-        onChangeText={setModel}
-        autoCapitalize="none"
-        autoCorrect={false}
-      />
+      {models.length > 0 ? (
+        <View style={styles.group}>
+          <SectionTitle title="Model" />
+          <View style={styles.wrap}>
+            {modelChoices(models).map((choice) => (
+              <Chip
+                key={choice.id ?? ""}
+                label={choice.label}
+                selected={pickedModel === choice.id}
+                onPress={() => setModelPick(choice.id)}
+              />
+            ))}
+          </View>
+        </View>
+      ) : (
+        <Input
+          label="Model (optional)"
+          placeholder="The agent's default"
+          value={model}
+          onChangeText={setModel}
+          autoCapitalize="none"
+          autoCorrect={false}
+        />
+      )}
       {issue ? (
         <Text style={styles.hint}>
           {`The agent starts with ${issue.key} (${issue.name}): its title and description are the first prompt, and the thread is linked to the issue.`}

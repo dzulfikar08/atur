@@ -19,7 +19,11 @@ import { Transcript } from "@/components/terminal/transcript";
 import { Text, type IconName } from "@/components/ui";
 import { api } from "@/lib/api";
 import { directManager } from "@/lib/direct";
-import { directAttention, directSessionTitle } from "@/lib/direct/session-meta";
+import {
+  directAttention,
+  directSessionTitle,
+  THREAD_SESSION_TEXT,
+} from "@/lib/direct/session-meta";
 import { parsePaneTarget } from "@/lib/direct/transport-choice";
 import { useDirect } from "@/lib/direct/use-direct";
 import { ATTENTION_LABEL, paneAttention, paneTitle } from "@/lib/pane-meta";
@@ -241,7 +245,9 @@ export function PaneScreen({ paneId }: { paneId: string }) {
       <KeyboardFrame variant="fill">
         {bridgeError ? (
           <Text style={styles.errorText}>
-            {transport === "direct" ? "Direct" : "Bridge"} error: {bridgeError}
+            {bridgeError === THREAD_SESSION_TEXT
+              ? bridgeError
+              : `${transport === "direct" ? "Direct" : "Bridge"} error: ${bridgeError}`}
           </Text>
         ) : null}
 

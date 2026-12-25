@@ -53,7 +53,7 @@ export function agentPushMessage(
   };
 }
 
-// An agent thread (ATUR-9) finished a turn or waits for an approval. The bridge
+// An agent thread (ATUR-9) finished a turn or waits for an approval or a question. The bridge
 // sends its local session id; the relay prefixes it with the machine.
 export const threadEventSchema = z.object({
   type: z.literal("thread"),
@@ -64,6 +64,9 @@ export const threadEventSchema = z.object({
   // Kept whole: the phone answers the approval by this id.
   approval_id: z.string().min(1).max(1024).nullish(),
   approval_title: optionalText(300),
+  /** Bridge 0.6.0: "blocked" on a question with no approval waiting. Kept whole, like approval_id. */
+  question_id: z.string().min(1).max(1024).nullish(),
+  question_text: optionalText(300),
   /** For "done": the finished turn's last record (ATUR-11), so the Worker reads that turn. */
   turn_seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullish(),
 });
@@ -82,12 +85,16 @@ const AGENT_NAMES: Record<string, string> = {
 /** Push payload for a thread event; `to` is filled per device. */
 export function threadPushMessage(event: ThreadEvent, label: string): Omit<ExpoPushMessage, "to"> {
   const title = event.title || AGENT_NAMES[event.agent ?? ""] || "Agent thread";
+  // An approval comes first; with none, a question: its text, and no approve/deny actions.
+  const question = event.status === "blocked" && !event.approval_id && !!event.question_id;
   const lead =
-    event.status === "blocked"
-      ? event.approval_title
-        ? `Approve? ${event.approval_title}`
-        : "Needs your approval"
-      : "Finished";
+    event.status !== "blocked"
+      ? "Finished"
+      : question
+        ? event.question_text || "Has a question for you"
+        : event.approval_title
+          ? `Approve? ${event.approval_title}`
+          : "Needs your approval";
   const blocked = event.status === "blocked" && !!event.approval_id;
   return {
     title,
@@ -101,6 +108,7 @@ export function threadPushMessage(event: ThreadEvent, label: string): Omit<ExpoP
       thread_id: event.thread_id,
       status: event.status,
       ...(event.approval_id ? { approval_id: event.approval_id } : {}),
+      ...(question ? { question_id: event.question_id } : {}),
     },
   };
 }

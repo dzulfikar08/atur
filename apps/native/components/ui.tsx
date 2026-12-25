@@ -1,5 +1,13 @@
 import { Ionicons } from "@expo/vector-icons";
-import React, { Fragment, useEffect, useRef, useState, type ComponentProps } from "react";
+import { NavigationContext } from "expo-router/react-navigation";
+import React, {
+  Fragment,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -690,6 +698,15 @@ export function Sheet({
   children: React.ReactNode;
 }) {
   const insets = useSafeAreaInsets();
+  // A link in the sheet that opens another screen would leave the sheet on top of it: the screen
+  // under the sheet losing focus closes it.
+  const navigation = useContext(NavigationContext);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!visible || !navigation) return;
+    return navigation.addListener("blur", () => closeRef.current());
+  }, [visible, navigation]);
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <KeyboardAvoidingView

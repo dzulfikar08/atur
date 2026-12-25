@@ -9,20 +9,28 @@
  *        worktree:{base_ref?,from_origin?,name?}} -> 201 {thread, worktree}
  *        (a new Git worktree each time; never the project's own folder)
  *   GET  /threads/:id/history?before&max  -> {records, moreBefore}  (no before: the newest)
- *   POST /threads/:id/prompt {text}       -> {ok:true}
+ *   POST /threads/:id/prompt {text, steer?} -> {ok:true}  (steer: into the running turn)
  *   POST /threads/:id/interrupt           -> {ok:true}
  *   POST /threads/:id/answer {approval,decision} -> {ok:true}
  *   POST /threads/:id/link {link: {label,title,url} | null} -> {ok:true}
+ *   POST /threads/:id/question {question, answers: [{selected, text?}] | null} -> {ok:true}
+ *   POST /threads/:id/queue {id, action: "remove"|"sendNow"} -> {ok:true}
+ *   POST /threads/:id/resume              -> {ok:true}  (held threads go on)
+ *   POST /threads/:id/rewind {prompt, restore_files?, text?} -> {ok:true}
+ *   POST /threads/:id/settings {model?, effort?, fast?, access?, plan?} -> {ok:true}
+ *        (merged over the thread's current settings)
  *   WS   /thread?session=<id>[&after=<seq>]
  *
- * 400 invalid input, 404 unknown thread, 501 no agent threads on this machine,
- * 502 terminal server failure; every error is `{error}` with the server's message.
+ * 400 invalid input, 404 unknown thread, 501 no agent threads on this machine
+ * (or an Atur Terminal too old for the request), 502 terminal server failure;
+ * every error is `{error}` with the server's message.
  */
 import {
   InputError,
   PaneGoneError,
   ThreadsUnsupportedError,
   type PaneBackend,
+  type QuestionAnswer,
   type StartThreadOptions,
   type ThreadBackend,
   type ThreadSubscription,
@@ -34,6 +42,7 @@ import {
   PROVIDER_BY_AGENT,
   type AccessName,
   type DecisionName,
+  type SettingsJson,
   type ThreadLinkJson,
   type ThreadListJson,
 } from "./thread-json";
@@ -107,6 +116,88 @@ export function parseLink(value: unknown): ThreadLinkJson | null {
   return { label, title, url };
 }
 
+/** Atur Terminal's limits on questions (`validate_answers`), in UTF-8 bytes. */
+export const MAX_QUESTIONS = 16;
+export const MAX_QUESTION_OPTIONS = 64;
+export const MAX_QUESTION_TEXT = 8 * 1024;
+/** The longest model name or effort (`MAX_AGENT_NAME`). */
+const MAX_AGENT_NAME = 1024;
+/** What Atur Terminal accepts as a model or effort: it becomes a command-line argument. */
+const AGENT_ARGUMENT = /^[A-Za-z0-9._:/@+[\]-]+$/;
+
+/** `answers: [{selected: string[], text?: string}] | null` as Atur Terminal accepts them. */
+export function parseAnswers(value: unknown): QuestionAnswer[] | null {
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_QUESTIONS) {
+    throw new InputError(`answers must be 1 to ${MAX_QUESTIONS} answers, or null to decline`);
+  }
+  return value.map((raw, i) => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new InputError(`answers[${i}] must be {selected, text?}`);
+    }
+    const { selected = [], text } = raw as Record<string, unknown>;
+    if (
+      !Array.isArray(selected) ||
+      selected.length > MAX_QUESTION_OPTIONS ||
+      selected.some((l) => typeof l !== "string" || utf8Length(l) > MAX_QUESTION_TEXT)
+    ) {
+      throw new InputError(
+        `answers[${i}].selected must be at most ${MAX_QUESTION_OPTIONS} option labels`,
+      );
+    }
+    if (text !== undefined && text !== null && typeof text !== "string") {
+      throw new InputError(`answers[${i}].text must be a string`);
+    }
+    const typed = typeof text === "string" && text.trim() !== "" ? text : null;
+    if (typed !== null && utf8Length(typed) > MAX_QUESTION_TEXT) {
+      throw new InputError(`answers[${i}].text is too long`);
+    }
+    if (selected.length === 0 && typed === null) {
+      throw new InputError(`answers[${i}] needs a chosen option or a text`);
+    }
+    return { selected: selected as string[], text: typed };
+  });
+}
+
+function agentArgument(value: unknown, key: string): string | null {
+  if (value === null) return null;
+  if (
+    typeof value !== "string" ||
+    value === "" ||
+    value.startsWith("-") ||
+    value.length > MAX_AGENT_NAME ||
+    !AGENT_ARGUMENT.test(value)
+  ) {
+    throw new InputError(`${key} must be a model or effort name, or null for the default`);
+  }
+  return value;
+}
+
+/** `{model?, effort?, fast?, access?, plan?}`: only the keys given change. */
+export function parseSettings(body: Record<string, unknown>): Partial<SettingsJson> {
+  const change: Partial<SettingsJson> = {};
+  if (body.model !== undefined) change.model = agentArgument(body.model, "model");
+  if (body.effort !== undefined) change.effort = agentArgument(body.effort, "effort");
+  for (const key of ["fast", "plan"] as const) {
+    if (body[key] === undefined) continue;
+    if (typeof body[key] !== "boolean") throw new InputError(`${key} must be true or false`);
+    change[key] = body[key];
+  }
+  if (body.access !== undefined)
+    change.access = oneOf<AccessName>(body.access, ACCESS_NUMBERS, "access");
+  if (Object.keys(change).length === 0) {
+    throw new InputError("name at least one of model, effort, fast, access, plan");
+  }
+  return change;
+}
+
+function optionalFlag(body: Record<string, unknown>, key: string): boolean {
+  const value = body[key];
+  if (value === undefined || value === null) return false;
+  if (typeof value !== "boolean") throw new InputError(`${key} must be true or false`);
+  return value;
+}
+
 function startOptions(body: Record<string, unknown>): StartThreadOptions {
   const project = optionalString(body, "project");
   if (project !== undefined && !/^[0-9a-f]{32}$/.test(project)) {
@@ -140,7 +231,8 @@ export function threadErrorResponse(e: unknown): Response {
   return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 502 });
 }
 
-const ROUTE = /^\/threads\/([^/]+)\/(history|prompt|interrupt|answer|link)$/;
+const ROUTE =
+  /^\/threads\/([^/]+)\/(history|prompt|interrupt|answer|link|question|queue|resume|rewind|settings)$/;
 const IMAGE_ROUTE = /^\/threads\/([^/]+)\/images\/([^/]+)$/;
 
 /** The matching thread route's response, or null when the request is not one of them. */
@@ -212,7 +304,44 @@ export async function handleThreads(
     }
     if (req.method !== "POST") return null;
     if (action === "prompt") {
-      await need(threads).promptThread(id, requiredString(await readJson(req), "text"));
+      const body = await readJson(req);
+      await need(threads).promptThread(
+        id,
+        requiredString(body, "text"),
+        optionalFlag(body, "steer"),
+      );
+    } else if (action === "question") {
+      const body = await readJson(req);
+      if (!Object.hasOwn(body, "answers")) {
+        throw new InputError("answers is required (null declines)");
+      }
+      const answers = parseAnswers(body.answers);
+      await need(threads).answerQuestion(id, requiredString(body, "question"), answers);
+      console.log(`thread ${id}: question ${answers === null ? "declined" : "answered"}`);
+    } else if (action === "queue") {
+      const body = await readJson(req);
+      const prompt = body.id;
+      if (typeof prompt !== "string" || !/^[0-9]{1,20}$/.test(prompt)) {
+        throw new InputError("id must be a queued prompt id (a decimal string)");
+      }
+      if (body.action !== "remove" && body.action !== "sendNow") {
+        throw new InputError("action must be one of remove, sendNow");
+      }
+      await need(threads).changeQueued(id, prompt, body.action);
+    } else if (action === "resume") {
+      await need(threads).resumeThread(id);
+    } else if (action === "rewind") {
+      const body = await readJson(req);
+      const prompt = body.prompt;
+      if (typeof prompt !== "number" || !Number.isSafeInteger(prompt) || prompt < 1) {
+        throw new InputError("prompt must be the record number of one of your prompts");
+      }
+      const text = optionalString(body, "text") ?? null;
+      if (text !== null && text.trim() === "") throw new InputError("text must not be blank");
+      await need(threads).rewindThread(id, prompt, optionalFlag(body, "restore_files"), text);
+      console.log(`thread ${id}: rewound to before record ${prompt}`);
+    } else if (action === "settings") {
+      await need(threads).configureThread(id, parseSettings(await readJson(req)));
     } else if (action === "interrupt") {
       await need(threads).interruptThread(id);
     } else if (action === "answer") {
