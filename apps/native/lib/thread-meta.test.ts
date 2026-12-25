@@ -64,8 +64,8 @@ describe("thread meta", () => {
   });
 
   test("background tasks: a finished thread still runs", () => {
-    expect(threadStatusLabel("done", 2)).toBe("2 running in the background");
-    expect(threadStatusLabel("idle", 1)).toBe("1 running in the background");
+    expect(threadStatusLabel("done", 2)).toBe("2 in background");
+    expect(threadStatusLabel("idle", 1)).toBe("1 in background");
     expect(threadStatusLabel("done", 0)).toBe("Done");
     expect(threadStatusLabel("blocked", 3)).toBe("Needs you");
     const sorted = sortThreads([
@@ -123,7 +123,7 @@ describe("thread meta", () => {
       ]),
     ).toEqual([
       { id: null, label: "Default" },
-      { id: "o", label: "Opus (default)" },
+      { id: "o", label: "Opus" },
       { id: "s", label: "Sonnet" },
     ]);
   });

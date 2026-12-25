@@ -100,11 +100,11 @@ export function threadTitle(thread: { title: string; agent: ThreadAgent }): stri
 
 /**
  * The status a thread shows: with background tasks running, a finished or
- * idle thread is not done yet ("2 running in the background").
+ * idle thread is not done yet ("2 in background").
  */
 export function threadStatusLabel(state: ThreadState, background: number): string {
   if (background > 0 && (state === "done" || state === "idle")) {
-    return `${background} running in the background`;
+    return `${background} in background`;
   }
   return STATE_LABEL[state];
 }
@@ -189,7 +189,7 @@ export function modelChoices(
 ): { id: string | null; label: string }[] {
   return [
     { id: null, label: "Default" },
-    ...models.map((m) => ({ id: m.id, label: m.default ? `${m.name} (default)` : m.name })),
+    ...models.map((m) => ({ id: m.id, label: m.name })),
   ];
 }
 

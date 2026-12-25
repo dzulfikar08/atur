@@ -127,7 +127,7 @@ jobs:
       # core.ref: libatur_mobile.so for the two ABIs the AAB ships (build-native-aab.sh ARCHS) and the Kotlin bindings.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.92.0
+          toolchain: 1.100.1
           targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Build the Rust core (arm64-v8a, armeabi-v7a)

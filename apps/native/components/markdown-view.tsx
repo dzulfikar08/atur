@@ -148,13 +148,18 @@ function List({ list }: { list: Tokens.List }) {
   );
 }
 
+/** The narrowest a table column gets, in points. */
+const TABLE_COLUMN = 140;
+
 /**
- * A table: columns of at least `cell.minWidth`, stretched to the full width when they fit in it,
- * scrolling sideways when they don't.
+ * A table of equally wide columns: they share the full width when each gets at least
+ * TABLE_COLUMN of it, else the table scrolls sideways.
  */
 function Table({ table }: { table: Tokens.Table }) {
   const rows = [table.header, ...table.rows];
   const [width, setWidth] = useState(0);
+  // Less the table's 1-point border on each side, so a fitting table doesn't scroll.
+  const column = Math.max(TABLE_COLUMN, (width - 2) / Math.max(1, table.header.length));
   return (
     <ScrollView
       horizontal
@@ -162,12 +167,11 @@ function Table({ table }: { table: Tokens.Table }) {
       nestedScrollEnabled
       onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
     >
-      {/* Less the table's 1-point border on each side, so a fitting table doesn't scroll. */}
-      <View style={width > 0 ? { minWidth: width - 2 } : undefined}>
+      <View>
         {rows.map((cells, r) => (
           <View key={r} style={styles.tableRow}>
             {cells.map((cell, c) => (
-              <View key={c} style={[styles.cell, r === 0 && styles.cellHead]}>
+              <View key={c} style={[styles.cell, { width: column }, r === 0 && styles.cellHead]}>
                 <Text
                   style={[
                     styles.cellText,
@@ -312,10 +316,6 @@ const styles = StyleSheet.create((theme) => ({
   },
   tableRow: { flexDirection: "row" },
   cell: {
-    flexGrow: 1,
-    flexShrink: 0,
-    flexBasis: 140,
-    minWidth: 140,
     padding: theme.spacing.sm,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: theme.colors.hairline,

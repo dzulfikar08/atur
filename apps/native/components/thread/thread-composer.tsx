@@ -14,7 +14,7 @@ import { actionErrorText } from "@/lib/thread-meta";
  * types into a terminal; this one posts the text to the thread instead.
  *
  * While a turn runs (`running`) a message waits in the queue until the agent
- * finishes; the "Send now" toggle, or a long press on Send, sends it into the
+ * finishes; the "Don't wait" toggle, or a long press on Send, sends it into the
  * running turn instead (steering), when `canSteer`.
  */
 export function ThreadComposer({
@@ -79,7 +79,7 @@ export function ThreadComposer({
                 pressed && styles.pressed,
               ]}
             >
-              <Text style={[styles.toggleLabel, steer && styles.toggleLabelOn]}>Send now</Text>
+              <Text style={[styles.toggleLabel, steer && styles.toggleLabelOn]}>Don't wait</Text>
             </Pressable>
           ) : null}
         </View>

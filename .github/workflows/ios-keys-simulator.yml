@@ -30,7 +30,7 @@ jobs:
           bun-version: 1.4.4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.92.0
+          toolchain: 1.100.1
       - run: bun install --frozen-lockfile
       - name: Cache the iOS Rust core
         id: core

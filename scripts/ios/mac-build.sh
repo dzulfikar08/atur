@@ -148,6 +148,12 @@ fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
 [ "$(plist "$APPDIR/Info.plist" CFBundleIdentifier)" = "$BUNDLE_ID" ] || fail "bundle id is not $BUNDLE_ID"
 [ "$(plist "$APPDIR/Info.plist" CFBundleVersion)" = "$BUILD_NUMBER" ] || fail "CFBundleVersion is not $BUILD_NUMBER"
 sdk=$(plist "$APPDIR/Info.plist" DTSDKName)
+# iOS 27 aborts an app built with its SDK that doesn't start through a scene (plugins/with-scene-lifecycle.js).
+case $sdk in
+  iphoneos2[7-9]* | iphoneos[3-9]*)
+    plist "$APPDIR/Info.plist" UIApplicationSceneManifest > /dev/null ||
+      fail "built with $sdk without UIApplicationSceneManifest: iOS 27 aborts it at launch" ;;
+esac
 case $sdk in iphoneos2[6-9]* | iphoneos[3-9]*) ;; *) fail "built with $sdk, App Store Connect wants the iOS 26 SDK or later" ;; esac
 
 # Entitlements and profile: an App Store profile has no device list and no get-task-allow.
