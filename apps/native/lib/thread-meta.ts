@@ -187,10 +187,7 @@ export function promptFromLabel(from: PromptFrom | undefined): string | null {
 export function modelChoices(
   models: readonly ThreadModel[],
 ): { id: string | null; label: string }[] {
-  return [
-    { id: null, label: "Default" },
-    ...models.map((m) => ({ id: m.id, label: m.name })),
-  ];
+  return [{ id: null, label: "Default" }, ...models.map((m) => ({ id: m.id, label: m.name }))];
 }
 
 /**
