@@ -34,7 +34,7 @@ Atur tools are prefixed `mcp__atur__`. ALWAYS pass `workspace` (slug) AND `proje
 **Step 1: Discover the workspace and project.**
 
 ```
-list_workspaces → get the slug (e.g. "opexmx", "voltrus", "cloudagni")
+list_workspaces → get the slug (e.g. "joyofit", "voltrus", "cloudagni")
 list_projects(workspace="<slug>") → get project UUIDs
 ```
 
@@ -55,7 +55,6 @@ State UUIDs are needed for `update_issue` (changing status). Label UUIDs are nee
 
 | Name                  | Slug                 |
 | --------------------- | -------------------- |
-| OpexMX                | `opexmx`             |
 | Voltrus               | `voltrus`            |
 | Cowculator            | `cowculator`         |
 | E-Pondok              | `e-pondok`           |
@@ -76,6 +75,8 @@ State UUIDs are needed for `update_issue` (changing status). Label UUIDs are nee
 | Mailflare             | `mailflare`          |
 | intip                 | `intip`              |
 | AturPDF               | `aturpdf`            |
+
+> **OpexMX is not in Atur.** It moved to opex-aio: use the `opex-aio` MCP tools (`mcp__opex-aio__*`) for OpexMX tasks.
 
 > **IMPORTANT**: Slugs verified 2026-09-03 (all owned by `ab39f025…` / dzulfikar). If `list_workspaces` returns different results, trust the live data.
 
@@ -320,7 +321,7 @@ update_issue(state_id=need_review)
 
 1. **Always pass `workspace` and `project_id`** — tools fail or use wrong context without them.
 2. **`description_html` accepts HTML** — use `<h3>`, `<h4>`, `<ul><li>`, `<p>`, `<strong>`, `<code>`, `<table>` tags. Do NOT pass markdown.
-3. **IDs are UUIDs** — workspace slugs are short strings (e.g. `opexmx`), but project_id, issue_id, state_id, label_id, sprint_id are all UUIDs like `73bcddf0-f5fa-4340-bbb3-40b12e98c6a6`.
+3. **IDs are UUIDs** — workspace slugs are short strings (e.g. `voltrus`), but project_id, issue_id, state_id, label_id, sprint_id are all UUIDs like `73bcddf0-f5fa-4340-bbb3-40b12e98c6a6`.
 4. **Batch parallel calls** — `list_states`, `list_labels`, `list_issues` can all be called in parallel when you need setup data.
 5. **Get issue details with `get_issue`** — use `sequence_id` (the human-readable number, e.g. 35) OR `issue_id` (UUID). Both work.
 6. **Issue relations are bidirectional** — `blocks` means "this issue blocks the related one". `blocked_by` means "this issue is blocked by the related one".

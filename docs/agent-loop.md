@@ -279,7 +279,7 @@ claude mcp add atur --transport http https://app.diatur.com/mcp -s user -H "X-AP
 
 ```bash
 export ATUR_API_KEY="pk_live_..."
-export ATUR_WORKSPACE="opexmx"
+export ATUR_WORKSPACE="voltrus"
 export ATUR_PROJECTS="My App,Backend API"     # names or identifiers, comma-separated
 export ATUR_AGENT="cmd"                        # cmd | claude | opencode
 export ATUR_AGENT_EMAIL="agent@diatur.com"
@@ -290,7 +290,7 @@ Run it under a process manager so it survives reboots and keeps polling:
 
 ```bash
 # tmux, e.g. inside a "supervisor" session
-tmux new-session -d -s supervisor 'ATUR_WORKSPACE=opexmx ATUR_PROJECTS="My App" scripts/agent-loop.sh >> /var/log/atur-agent-loop.log 2>&1'
+tmux new-session -d -s supervisor 'ATUR_WORKSPACE=voltrus ATUR_PROJECTS="My App" scripts/agent-loop.sh >> /var/log/atur-agent-loop.log 2>&1'
 # or systemd/launchd — it never exits on transient errors, just backs off
 ```
 
