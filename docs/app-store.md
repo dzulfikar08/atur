@@ -39,7 +39,7 @@ Source of truth: `docs/store-listing.json`; `scripts/check-store-listing.py` ver
 - The repository is still private, so the "Open source (AGPL-3.0): https://github.com/dzulfikar08/atur" line is **not** in the App Store descriptions. Add it back (en-US and id, and in `docs/store-listing.json`) once the repo is public.
 - Entered: app info localizations en-US (`17755fd6-6bf5-4fe0-8bff-ff8cf0ada154`) and id with name, subtitle and privacy policy URL; version localizations en-US (`bf57ca87-f4d4-4998-889d-deec82bd81e6`) and id (`89beb5ab-a037-4e76-b0aa-77a9e83d6134`) with description, keywords, promotional text, support URL and marketing URL.
 
-### Description (en-US) (1028 characters)
+### Description (en-US) (1827 characters)
 
 ```
 Atur is the mobile client for your Atur workspace: the issues, projects and notifications your team already uses on the web, always at hand.
@@ -54,6 +54,11 @@ TRIAGE ON THE GO
 • Create a new issue in a few taps.
 • Search issues across your workspace.
 
+YOUR CODING AGENTS, FROM YOUR PHONE
+• Follow your AI coding agents, answer their questions and review their plans.
+• Get an alert when an agent finishes or needs you.
+• Needs Atur Terminal on your computer.
+
 STAY IN THE LOOP
 • An inbox for mentions, assignments and updates, with unread counts.
 • Switch between workspaces and projects.
@@ -63,12 +68,19 @@ ONE ACCOUNT
 • Sign in with email and password, a one-time email code, Google or Sign in with Apple: the same account you use at app.diatur.com.
 • Delete your account any time from Profile.
 
+FREE FOR 14 DAYS
+The trial starts when you first sign in: no card, and nothing is charged when it ends. To keep using the app after that, choose Atur Solo (for you) or Atur Team (for everyone in the workspaces you own) in the app. The web app at app.diatur.com is free to use.
+
 Atur has no ads and does not sell your data.
 Privacy policy: https://diatur.com/privacy
 Support: https://diatur.com/support
+
+SUBSCRIPTIONS
+Atur Solo and Atur Team are monthly subscriptions, charged to your Apple Account when you confirm. They renew every month unless you cancel at least 24 hours before the period ends, in your App Store account settings.
+Terms of use: https://www.apple.com/legal/internet-services/itunes/dev/stdeula/
 ```
 
-### Description (id) (1082 characters)
+### Description (id) (1910 characters)
 
 ```
 Atur adalah aplikasi seluler untuk workspace Atur-mu: isu, proyek, dan notifikasi yang sudah dipakai timmu di web, kini selalu ada di tangan.
@@ -83,6 +95,11 @@ PILAH ISU DI MANA SAJA
 • Buat isu baru dalam beberapa ketukan.
 • Cari isu di seluruh workspace.
 
+AGEN CODING-MU, DARI PONSEL
+• Ikuti agen AI coding-mu, jawab pertanyaannya, dan tinjau rencananya.
+• Dapat pemberitahuan saat agen selesai atau membutuhkanmu.
+• Memerlukan Atur Terminal di komputermu.
+
 TETAP TERUPDATE
 • Kotak masuk untuk sebutan, penugasan, dan pembaruan, lengkap dengan hitungan belum dibaca.
 • Pindah antar workspace dan proyek.
@@ -92,9 +109,16 @@ SATU AKUN
 • Masuk dengan email dan kata sandi, kode sekali pakai lewat email, Google, atau Sign in with Apple: akun yang sama dengan di app.diatur.com.
 • Hapus akunmu kapan saja dari Profil.
 
+GRATIS 14 HARI
+Masa coba mulai saat kamu pertama kali masuk: tanpa kartu, dan tidak ada tagihan saat berakhir. Untuk terus memakai aplikasi setelahnya, pilih Atur Solo (untukmu) atau Atur Team (untuk semua orang di workspace milikmu) di dalam aplikasi. Aplikasi web di app.diatur.com tetap gratis.
+
 Atur tanpa iklan dan tidak menjual datamu.
 Kebijakan privasi: https://diatur.com/privacy
 Bantuan: https://diatur.com/support
+
+LANGGANAN
+Atur Solo dan Atur Team adalah langganan bulanan yang ditagihkan ke Akun Apple saat kamu mengonfirmasi. Langganan diperpanjang tiap bulan kecuali dibatalkan minimal 24 jam sebelum periode berakhir, di pengaturan akun App Store.
+Ketentuan penggunaan: https://www.apple.com/legal/internet-services/itunes/dev/stdeula/
 ```
 
 What's New (1.1.0), en-US: `Today home, filters and grouping, a faster issue detail with comments, search, and Sign in with Apple. You can now delete your account from Profile.` (id): `Beranda Hari Ini, filter dan pengelompokan, detail isu yang lebih cepat dengan komentar, pencarian, dan Sign in with Apple. Kini kamu bisa menghapus akun dari Profil.` **Not entered**: App Store Connect refuses `whatsNew` on the first version of an app (HTTP 409 "cannot be edited at this time"); it only applies from the next update.
@@ -128,7 +152,7 @@ ACCOUNT DELETION. Profile -> Delete account permanently deletes the account. The
 
 USER CONTENT. Workspaces are private: only invited members see a workspace's issues and comments. There is no public feed and no way to message strangers.
 
-PURCHASES. The app has no in-app purchases, no subscriptions and no links to buy anything. It is free.
+PURCHASES. Two monthly auto-renewable subscriptions, Atur Solo and Atur Team: Profile -> Plan, with Restore purchases. A new account first gets a 14-day free trial from our server (not a store trial; nothing is charged when it ends). The demo account is in a long trial, so everything is open and both plans can still be bought.
 
 PERMISSIONS. Microphone and Speech Recognition, both only when the user taps the mic button to dictate into a text field (pane prompt, issue comment, new-issue description, Send feedback). The permission prompts appear on first use, never at launch. Speech is turned into text by the iPhone's speech recognizer; when the device supports on-device recognition the app requires it, so no audio leaves the phone. The app does not record, store or upload audio. Notifications (alerts when an agent pane finishes or needs you) are requested the first time the user turns them on. Nothing else is requested. Sign in with Apple and Google sign-in use the system authentication sheets; Google sign-in opens the system browser (ASWebAuthenticationSession) and returns to the app through the atur:// link.
 

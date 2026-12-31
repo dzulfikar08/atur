@@ -87,7 +87,7 @@ Source of truth: `docs/store-listing.json`; `scripts/check-store-listing.py` ver
 
 - **App name** (24): `Atur: Project Management`
 - **Short description** (55): `Your team's issues, projects and inbox, in your pocket.`
-- **Full description** (1086):
+- **Full description** (1572):
 
 ```
 Atur is the mobile client for your Atur workspace: the issues, projects and notifications your team already uses on the web, always at hand.
@@ -102,6 +102,11 @@ TRIAGE ON THE GO
 • Create a new issue in a few taps.
 • Search issues across your workspace.
 
+YOUR CODING AGENTS, FROM YOUR PHONE
+• Follow your AI coding agents, answer their questions and review their plans.
+• Get an alert when an agent finishes or needs you.
+• Needs Atur Terminal on your computer.
+
 STAY IN THE LOOP
 • An inbox for mentions, assignments and updates, with unread counts.
 • Switch between workspaces and projects.
@@ -110,6 +115,9 @@ STAY IN THE LOOP
 ONE ACCOUNT
 • Sign in with email and password, a one-time email code, Google, or Apple on iPhone: the same account you use at app.diatur.com.
 • Delete your account any time from Profile.
+
+FREE FOR 14 DAYS
+The trial starts when you first sign in: no card, and nothing is charged when it ends. To keep using the app after that, choose Atur Solo (for you) or Atur Team (for everyone in the workspaces you own) in the app. The web app at app.diatur.com is free to use.
 
 Atur has no ads and does not sell your data. Privacy policy: https://diatur.com/privacy
 Support: https://diatur.com/support
@@ -120,7 +128,7 @@ Open source (AGPL-3.0): https://github.com/dzulfikar08/atur
 
 - **App name** (22): `Atur: Manajemen Proyek`
 - **Short description** (55): `Isu, proyek, dan kotak masuk timmu, langsung di ponsel.`
-- **Full description** (1139):
+- **Full description** (1640):
 
 ```
 Atur adalah aplikasi seluler untuk workspace Atur-mu: isu, proyek, dan notifikasi yang sudah dipakai timmu di web, kini selalu ada di tangan.
@@ -135,6 +143,11 @@ PILAH ISU DI MANA SAJA
 • Buat isu baru dalam beberapa ketukan.
 • Cari isu di seluruh workspace.
 
+AGEN CODING-MU, DARI PONSEL
+• Ikuti agen AI coding-mu, jawab pertanyaannya, dan tinjau rencananya.
+• Dapat pemberitahuan saat agen selesai atau membutuhkanmu.
+• Memerlukan Atur Terminal di komputermu.
+
 TETAP TERUPDATE
 • Kotak masuk untuk sebutan, penugasan, dan pembaruan, lengkap dengan hitungan belum dibaca.
 • Pindah antar workspace dan proyek.
@@ -143,6 +156,9 @@ TETAP TERUPDATE
 SATU AKUN
 • Masuk dengan email dan kata sandi, kode sekali pakai lewat email, Google, atau Apple di iPhone: akun yang sama dengan di app.diatur.com.
 • Hapus akunmu kapan saja dari Profil.
+
+GRATIS 14 HARI
+Masa coba mulai saat kamu pertama kali masuk: tanpa kartu, dan tidak ada tagihan saat berakhir. Untuk terus memakai aplikasi setelahnya, pilih Atur Solo (untukmu) atau Atur Team (untuk semua orang di workspace milikmu) di dalam aplikasi. Aplikasi web di app.diatur.com tetap gratis.
 
 Atur tanpa iklan dan tidak menjual datamu. Kebijakan privasi: https://diatur.com/privacy
 Bantuan: https://diatur.com/support

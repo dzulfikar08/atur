@@ -122,7 +122,7 @@ android {""",
 # comment lines between `release {` and its signingConfig. Fail loudly instead
 # of silently shipping a debug-signed build.
 s, n = re.subn(
-    r"(buildTypes \{.*?\n        release \{.*?signingConfig signingConfigs\.)(?:debug|release)",
+    r"(buildTypes \{.*?\n        release \{.*?signingConfig(?: =)? signingConfigs\.)(?:debug|release)",
     lambda m: m.group(1) + "release",
     s, count=1, flags=re.S,
 )
