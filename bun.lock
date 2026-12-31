@@ -128,7 +128,7 @@
     },
     "apps/bridge": {
       "name": "@atur/bridge",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "devDependencies": {
         "@types/bun": "^1.2.0",
       },
@@ -167,6 +167,7 @@
         "expo-file-system": "~57.0.7",
         "expo-font": "~57.0.3",
         "expo-haptics": "~57.0.3",
+        "expo-iap": "6.2.0",
         "expo-image-picker": "~57.0.20",
         "expo-intent-launcher": "~57.0.1",
         "expo-linking": "~57.0.9",
@@ -2025,6 +2026,8 @@
     "expo-glass-effect": ["expo-glass-effect@57.0.4", "", { "peerDependencies": { "expo": "*", "react": "*", "react-native": "*" } }, "sha512-/AG2Kljbqfgxu+GchI2YFIbxiF9cPsIpCy4iNDzlRiZk9rvR6BwRfB6gfQVu3V2ExaoGf2h5IsEnqVI5MYNBAg=="],
 
     "expo-haptics": ["expo-haptics@57.0.3", "", { "peerDependencies": { "expo": "*" } }, "sha512-qucUXtwtJdtECKSQK5D6TQBc/0SxKj7s5wQ4mrfSxhZsHrS9a4rcxINl/gbruMaY9spTXStco32ST4pV0vXmxw=="],
+
+    "expo-iap": ["expo-iap@6.2.0", "", { "peerDependencies": { "@amazon-devices/keplerscript-appstore-iap-lib": "~2.13.0", "@amazon-devices/package-manager-lib": "~1.0.1767254401", "expo": "*", "react": "*", "react-native": "*" }, "optionalPeers": ["@amazon-devices/keplerscript-appstore-iap-lib", "@amazon-devices/package-manager-lib"] }, "sha512-XFlMAFZZkKfKEW4+B1Zx5swHO7krSGe+vWbvAD2Xoc4f/udMEyFxPiPaYLiQSv9pNXP681KlvTNZo/VV85736A=="],
 
     "expo-image-loader": ["expo-image-loader@57.0.1", "", { "peerDependencies": { "expo": "*" } }, "sha512-uhrZKLT/cTl2mXyR28kPpVkS5O+PK9N1QA/07IFM4f5T4g0lTW1JHT3NEWwEEsGFldPmVX4j7LwUVVZxE+woug=="],
 

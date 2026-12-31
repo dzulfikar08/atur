@@ -35,6 +35,10 @@ export interface Billing {
   entitled: boolean;
   /** False on self-hosted servers: no plan is ever required. */
   managed: boolean;
+  /** Where the plan was bought. Absent on servers older than the in-app plans. */
+  source?: "web" | "apple" | "google" | null;
+  /** End of the free trial, past or future. */
+  trial_ends_at?: string | null;
 }
 
 /** One row of GET /api/panes (herdr bridge wire format, proxied verbatim). */

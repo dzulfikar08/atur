@@ -109,6 +109,8 @@ describe.skipIf(!sqliteSupported)("atur billing", () => {
       entitled: true,
       managed: true,
       checkoutOpen: false,
+      source: "web",
+      trialEndsAt: null,
     });
     expect((await billing("u3")).entitled).toBe(false);
   });
@@ -191,6 +193,8 @@ describe.skipIf(!sqliteSupported)("atur billing", () => {
       entitled: true,
       managed: false,
       checkoutOpen: true,
+      source: null,
+      trialEndsAt: null,
     });
   });
 
@@ -212,13 +216,40 @@ describe.skipIf(!sqliteSupported)("atur billing", () => {
         env as never,
       );
 
-    it("402s unentitled native requests except the exempt ones", async () => {
+    it("402s native requests after the trial, except the exempt ones", async () => {
+      await t.db
+        .insert(schema.appTrials)
+        .values({ userId: "u3", startedAt: "2026-01-01", endsAt: "2026-01-15T00:00:00.000Z" });
       const res = await call("/api/workspaces");
       expect(res.status).toBe(402);
       expect(await res.json()).toEqual({ error: "plan_required" });
       expect((await call("/api/users/me")).status).toBe(200);
       expect((await call("/api/me/push-tokens", { method: "DELETE" })).status).toBe(200);
       expect((await call("/api/me/push-tokens", { method: "PUT" })).status).toBe(402);
+      expect((await call("/api/me/store/apple", { method: "POST" })).status).toBe(200);
+      expect(await t.db.select().from(schema.appTrials)).toHaveLength(1);
+    });
+
+    it("the first app request starts one 14-day trial; the web never does", async () => {
+      expect((await gated.request("/api/workspaces", {}, env as never)).status).toBe(200);
+      expect(await billing("u3")).toMatchObject({ entitled: false, trialEndsAt: null });
+      expect((await call("/api/workspaces")).status).toBe(200);
+      const [trial] = await t.db.select().from(schema.appTrials);
+      expect(Date.parse(trial!.endsAt) - Date.parse(trial!.startedAt)).toBe(14 * 86_400_000);
+      await call("/api/workspaces");
+      expect(await t.db.select().from(schema.appTrials)).toEqual([trial]);
+      expect(await billing("u3")).toMatchObject({
+        entitled: true,
+        status: "trialing",
+        plan: null,
+        trialEndsAt: trial!.endsAt,
+      });
+    });
+
+    it("a paying account starts no trial", async () => {
+      await post(subPayload());
+      expect((await call("/api/workspaces", {}, "u1")).status).toBe(200);
+      expect(await t.db.select().from(schema.appTrials)).toHaveLength(0);
     });
 
     it("lets web clients and entitled users through", async () => {

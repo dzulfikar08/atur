@@ -2,7 +2,7 @@
   "expo": {
     "name": "Atur",
     "slug": "atur",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": "atur",
@@ -50,6 +50,7 @@
         }
       ],
       "expo-web-browser",
+      "expo-iap",
       [
         "expo-camera",
         {

@@ -56,6 +56,7 @@ import { wsTicketRoutes } from "./routes/wsTickets";
 import { isWsTicketUpgrade } from "./lib/wsTicket";
 import { polarWebhookRoutes, polarRoutes } from "./routes/polar";
 import { billingWebhookRoutes, waitlistRoutes } from "./routes/billing";
+import { appStoreWebhookRoutes, storeRoutes } from "./routes/store";
 import { requirePlanForNative } from "./middleware/planGate";
 import { meRoutes } from "./routes/me";
 // Personal notes — static /notes prefix must win over meRoutes' generic
@@ -124,6 +125,8 @@ export function createApp(): Hono<{ Bindings: Env }> {
   app.route("/webhooks/polar", polarWebhookRoutes);
   // Atur Cloud plan webhook (Solo/Team subscriptions) — signature-verified, public.
   app.route("/webhooks/atur-billing", billingWebhookRoutes);
+  // App Store Server Notifications V2: signed by Apple, public.
+  app.route("/webhooks/app-store", appStoreWebhookRoutes);
   // Atur Cloud waitlist signup (diatur.com + /billing) — public, rate-limited.
   app.route("/public/waitlist", waitlistRoutes);
 
@@ -165,6 +168,7 @@ export function createApp(): Hono<{ Bindings: Env }> {
   app.route("/api/workspaces/:slug/analytics", analyticsRoutes);
   app.route("/api/me/notes", noteRoutes);
   app.route("/api/me/machines", machineRoutes);
+  app.route("/api/me/store", storeRoutes);
   app.route("/api/me/automations", automationRoutes);
   app.route("/api/me", meRoutes);
   app.route("/api/workspaces/:slug/timesheet", timesheetRoutes);

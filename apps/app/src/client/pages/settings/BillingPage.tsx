@@ -54,7 +54,13 @@ const STATUS_LABEL: Record<string, string> = {
   canceled: "Canceled",
   revoked: "Ended",
   past_due: "Payment past due",
+  expired: "Ended",
 };
+
+const STORE_NAME = { apple: "the App Store", google: "Google Play" } as const;
+
+const hasPlan = (billing: Billing | undefined) =>
+  billing?.entitled === true && !(billing.status === "trialing" && billing.source === null);
 
 export default function BillingPage() {
   const qc = useQueryClient();
@@ -65,10 +71,13 @@ export default function BillingPage() {
     queryKey: ["me"],
     queryFn: () => apiFetch<BillingMe>("/users/me/"),
     // The Polar webhook can lag the redirect: poll until the plan lands.
-    refetchInterval: (q) => (returning && q.state.data?.billing?.entitled === false ? 2500 : false),
+    refetchInterval: (q) =>
+      returning && q.state.data && !hasPlan(q.state.data.billing) ? 2500 : false,
   });
 
-  const entitled = me?.billing?.entitled === true;
+  // The free trial unlocks the app too, but the plans stay on offer.
+  const entitled = hasPlan(me?.billing);
+  const onTrial = me?.billing?.status === "trialing" && me.billing.source === null;
   useEffect(() => {
     if (returning && entitled) {
       setParams({}, { replace: true });
@@ -100,7 +109,8 @@ export default function BillingPage() {
       <div>
         <h1 className="text-xl font-semibold">Billing</h1>
         <p className="text-sm text-muted-foreground">
-          Atur Cloud on the web is free. A Solo or Team plan unlocks the iOS and Android app.
+          Atur Cloud on the web is free. The iOS and Android app is free to try for 14 days; after
+          that it needs a Solo or Team plan.
         </p>
       </div>
 
@@ -131,7 +141,13 @@ export default function BillingPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {billing.status && (
+            {(billing.source === "apple" || billing.source === "google") && (
+              <p className="text-sm text-muted-foreground">
+                You bought this plan in the app. Change or cancel it in {STORE_NAME[billing.source]}
+                .
+              </p>
+            )}
+            {billing.source === "web" && (
               <Button asChild variant="outline">
                 <a href={PORTAL_URL} target="_blank" rel="noreferrer">
                   Manage billing
@@ -142,7 +158,16 @@ export default function BillingPage() {
         </Card>
       ) : (
         <>
-          {billing.status && (
+          {billing.trial_ends_at && (
+            <Card>
+              <CardContent className="py-4 text-sm">
+                {onTrial
+                  ? `Your free trial of the app runs until ${new Date(billing.trial_ends_at).toLocaleDateString()}. Pick a plan to keep using it after that.`
+                  : "Your free trial of the app has ended. Pick a plan to keep using it."}
+              </CardContent>
+            </Card>
+          )}
+          {billing.status && billing.source === "web" && (
             <Card>
               <CardContent className="flex items-center justify-between gap-4 py-4 text-sm">
                 <span>

@@ -6,6 +6,7 @@ import * as schema from "../db/schema";
 import { appleSiwaConfig, revokeAppleRefreshToken, type AppleSiwaEnv } from "../lib/appleAuth";
 import { nowISO } from "../lib/pagination";
 import * as accountsRepo from "../repositories/accounts";
+import * as billingRepo from "../repositories/billing";
 import * as sessionsRepo from "../repositories/sessions";
 import * as usersRepo from "../repositories/users";
 import * as workspaceRepo from "../repositories/workspaces";
@@ -79,6 +80,7 @@ export async function deleteAccount(
     .delete(schema.userHiddenWorkspaces)
     .where(eq(schema.userHiddenWorkspaces.userId, userId));
   await db.delete(schema.pushTokens).where(eq(schema.pushTokens.userId, userId));
+  await billingRepo.deleteStoreForUser(db, userId);
   await db.delete(schema.integrationTokens).where(eq(schema.integrationTokens.userId, userId));
   await db.delete(schema.notes).where(eq(schema.notes.userId, userId));
   await db.delete(schema.profiles).where(eq(schema.profiles.userId, userId));

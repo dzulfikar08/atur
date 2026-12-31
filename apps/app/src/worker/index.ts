@@ -4,6 +4,7 @@ import { runDueDateReminders } from "./services/reminders";
 import { gcUnclaimedAttachments } from "./services/feedback_attachments";
 import { syncAll as syncThreadsInboxes } from "./services/threads";
 import { tick as runAutomations } from "./services/automations";
+import { refreshPlaySubscriptions } from "./services/storeBilling";
 import { getDb } from "./db/index";
 import { OAUTH_NAV_PATHS } from "./lib/oauth";
 import type { Env } from "./lib/env";
@@ -12,6 +13,11 @@ import type { Env } from "./lib/env";
 export { BridgeRelay } from "./durable/bridgeRelay";
 
 const app = createApp();
+
+const refreshPlay = (env: Env, which: "due" | "all") =>
+  refreshPlaySubscriptions(getDb(env.DB), env, which).catch((e: unknown) => {
+    console.error("play subscription refresh failed:", e);
+  });
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -47,7 +53,8 @@ export default {
       pathname === "/widget.js" || // embeddable feedback widget (application/javascript)
       pathname.startsWith("/public/") || // public feedback board API (token-keyed, no session)
       pathname.startsWith("/webhooks/polar") || // Polar webhook receiver (per-workspace, signed)
-      pathname === "/webhooks/atur-billing"; // Atur's own Polar subscriptions (signed)
+      pathname === "/webhooks/atur-billing" || // Atur's own Polar subscriptions (signed)
+      pathname === "/webhooks/app-store"; // App Store subscription changes (signed by Apple)
     const isAuthApi = (pathname.startsWith("/auth/") && method !== "GET") || isOAuthNav;
 
     // Portal: the same /portal/:slug/... paths serve BOTH the customer-facing
@@ -87,6 +94,7 @@ export default {
       return;
     }
     if (controller.cron === "30 3 * * *") {
+      ctx.waitUntil(refreshPlay(env, "all"));
       ctx.waitUntil(
         runD1Backup(env).catch((e: unknown) => {
           console.error("d1 backup failed:", e);
@@ -95,6 +103,7 @@ export default {
       return;
     }
     if (controller.cron === "0 8 * * *") ctx.waitUntil(runDueDateReminders(env));
+    else ctx.waitUntil(refreshPlay(env, "due"));
     ctx.waitUntil(
       gcUnclaimedAttachments(getDb(env.DB), env).catch((e: unknown) => {
         console.error("feedback attachment gc failed:", e);

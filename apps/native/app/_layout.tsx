@@ -20,7 +20,7 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { UnistylesRuntime, useUnistyles } from "react-native-unistyles";
 
 import { AgentNotifications } from "@/components/agent-notifications";
-import { usePlanBlocked } from "@/components/plan-gate";
+import { usePlanBlocked, useStoreReplay } from "@/components/plan-gate";
 import { UpdateBanner } from "@/components/update-banner";
 import { directManager } from "@/lib/direct";
 import { startRoute } from "@/lib/direct/start-route";
@@ -132,6 +132,7 @@ function AppStack({ status, hasCredential }: { status: SessionStatus; hasCredent
   const { theme } = useUnistyles();
   const authed = status === "authed";
   const planBlocked = usePlanBlocked(authed);
+  useStoreReplay(authed);
   useStartArea(status, hasCredential);
 
   return (
@@ -153,6 +154,7 @@ function AppStack({ status, hasCredential }: { status: SessionStatus; hasCredent
           <Stack.Screen name="new-issue" options={{ title: "New issue", presentation: "modal" }} />
           <Stack.Screen name="search" options={{ title: "Search" }} />
           <Stack.Screen name="my-issues" options={{ title: "My issues" }} />
+          <Stack.Screen name="plan" options={{ title: "Plan" }} />
           <Stack.Screen name="direct" options={{ title: "Direct connection" }} />
           <Stack.Screen name="pane/[paneId]" options={{ title: "" }} />
           <Stack.Screen name="thread/[threadId]" options={{ title: "" }} />

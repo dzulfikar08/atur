@@ -11,6 +11,7 @@ import { HTTPException } from "hono/http-exception";
 import * as usersRepo from "../repositories/users";
 import * as accountService from "../services/account";
 import * as billingService from "../services/billing";
+import { isNativeClient } from "../middleware/planGate";
 import { deleteCookie } from "hono/cookie";
 import { sha256Hex } from "../lib/identify";
 
@@ -40,7 +41,9 @@ async function serveMe(c: Context<{ Bindings: Env }>) {
       and(eq(schema.workspaceMembers.memberId, userId), eq(schema.workspaceMembers.isActive, 1)),
     );
 
-  const billing = await billingService.billingFor(db, c.env, user);
+  const billing = await billingService.billingFor(db, c.env, user, {
+    startTrial: isNativeClient(c),
+  });
 
   return c.json({
     id: user.id,
