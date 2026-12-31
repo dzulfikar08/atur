@@ -10,6 +10,9 @@ export interface Billing {
   managed: boolean;
   /** Paid checkout is open; otherwise new customers join the waitlist. */
   checkout_open: boolean;
+  /** Where the plan was bought; it can only be changed or cancelled there. */
+  source: "web" | "apple" | "google" | null;
+  trial_ends_at: string | null;
 }
 
 export class ApiError extends Error {

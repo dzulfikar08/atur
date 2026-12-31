@@ -1,6 +1,7 @@
-// Atur Cloud plans (Solo $9 / Team $29) unlock the iOS/Android store app.
-// Polar owns payment; this module mirrors subscription webhooks into
-// billing_subscriptions and derives entitlement from them.
+// Atur Cloud plans (Solo $9 / Team $29) unlock the iOS/Android store app after a
+// 14-day trial. A plan is bought on the web (Polar; this module mirrors its
+// subscription webhooks into billing_subscriptions) or in the app
+// (services/storeBilling.ts). Entitlement is derived here from all of them.
 import type { DbClient } from "../db/index";
 import type { Env } from "../lib/env";
 import { nowISO } from "../lib/pagination";
@@ -16,7 +17,13 @@ export interface Billing {
   managed: boolean;
   /** Paid checkout is open; otherwise new customers join the waitlist. */
   checkoutOpen: boolean;
+  /** Where the plan in `plan` was bought; it can only be changed or cancelled there. */
+  source: "web" | "apple" | "google" | null;
+  /** End of the free trial, past or future; null when it never started. */
+  trialEndsAt: string | null;
 }
+
+export const TRIAL_DAYS = 14;
 
 export const BILLING_EVENT_TYPES = new Set([
   "subscription.created",
@@ -119,35 +126,102 @@ export function subscriptionGrantsAccess(sub: SubState, now = Date.now()): boole
   );
 }
 
-// Better plan first, then entitled before not.
-const rank = (s: repo.BillingSubscriptionRow) =>
-  (subscriptionGrantsAccess(s) ? 2 : 0) + (s.plan === "team" ? 1 : 0);
+interface OwnPlan {
+  plan: Plan;
+  status: string;
+  source: NonNullable<Billing["source"]>;
+  active: boolean;
+}
 
+async function ownPlans(db: DbClient, user: { id: string; email: string }): Promise<OwnPlan[]> {
+  const [web, store] = await Promise.all([
+    repo.listForUser(db, user.id, user.email),
+    repo.listStoreForUser(db, user.id),
+  ]);
+  const now = Date.now();
+  return [
+    ...web.map((s) => ({
+      plan: s.plan as Plan,
+      status: s.status,
+      source: "web" as const,
+      active: subscriptionGrantsAccess(s, now),
+    })),
+    ...store.map((s) => {
+      const active = Date.parse(s.expiresAt) > now;
+      return {
+        plan: s.plan as Plan,
+        status: active ? "active" : "expired",
+        source: s.source as "apple" | "google",
+        active,
+      };
+    }),
+  ];
+}
+
+// Entitled before not, then the better plan.
+const rank = (p: OwnPlan) => (p.active ? 2 : 0) + (p.plan === "team" ? 1 : 0);
+
+/**
+ * `startTrial`: the caller is using the app (or connecting a machine for it), so an account
+ * without a plan starts its one free trial now.
+ */
 export async function billingFor(
   db: DbClient,
   env: Pick<Env, "ATUR_BILLING_WEBHOOK_SECRET" | "ATUR_CHECKOUT_OPEN">,
   user: { id: string; email: string; isSuperuser?: boolean | number | null },
+  opts: { startTrial?: boolean } = {},
 ): Promise<Billing> {
   const checkoutOpen = env.ATUR_CHECKOUT_OPEN === "1";
   if (!env.ATUR_BILLING_WEBHOOK_SECRET) {
-    return { plan: null, status: null, entitled: true, managed: false, checkoutOpen };
+    return {
+      plan: null,
+      status: null,
+      entitled: true,
+      managed: false,
+      checkoutOpen,
+      source: null,
+      trialEndsAt: null,
+    };
   }
-  const own = (await repo.listForUser(db, user.id, user.email)).sort((a, b) => rank(b) - rank(a));
-  const best = own[0] ?? null;
+  const best = (await ownPlans(db, user)).sort((a, b) => rank(b) - rank(a))[0] ?? null;
   const base = {
-    plan: (best?.plan as Plan | undefined) ?? null,
+    plan: best?.plan ?? null,
     status: best?.status ?? null,
     managed: true,
     checkoutOpen,
+    source: best?.source ?? null,
+    trialEndsAt: null,
   };
 
-  if (user.isSuperuser) return { ...base, entitled: true };
-  if (own.some((s) => subscriptionGrantsAccess(s))) return { ...base, entitled: true };
+  if (user.isSuperuser || best?.active) return { ...base, entitled: true };
 
   const owners = (await repo.workspaceOwnersForMember(db, user.id)).filter((o) => o.id !== user.id);
   if (owners.length) {
-    const team = await repo.listTeamForOwners(db, owners);
-    if (team.some((s) => subscriptionGrantsAccess(s))) return { ...base, entitled: true };
+    const [web, store] = await Promise.all([
+      repo.listTeamForOwners(db, owners),
+      repo.storeTeamActive(
+        db,
+        owners.map((o) => o.id),
+        new Date().toISOString(),
+      ),
+    ]);
+    if (store || web.some((s) => subscriptionGrantsAccess(s))) return { ...base, entitled: true };
   }
-  return { ...base, entitled: false };
+
+  let trial = await repo.findTrial(db, user.id);
+  if (!trial && opts.startTrial) {
+    const now = Date.now();
+    trial = await repo.startTrial(db, {
+      userId: user.id,
+      startedAt: new Date(now).toISOString(),
+      endsAt: new Date(now + TRIAL_DAYS * 86_400_000).toISOString(),
+    });
+  }
+  const running = !!trial && Date.parse(trial.endsAt) > Date.now();
+  return {
+    ...base,
+    status: running ? "trialing" : base.status,
+    entitled: running,
+    trialEndsAt: trial?.endsAt ?? null,
+  };
 }

@@ -112,8 +112,17 @@ describe.skipIf(!sqliteSupported)("/api/me/machines", () => {
       expect(JSON.stringify(await list.json())).not.toContain(json.token);
     });
 
-    it("402s a user without an entitling plan and creates nothing", async () => {
+    it("starts the free trial for a user without a plan", async () => {
       caller = "free";
+      expect((await create()).res.status).toBe(201);
+      expect(await t.db.select().from(schema.appTrials)).toMatchObject([{ userId: "free" }]);
+    });
+
+    it("402s a user whose trial is over and creates nothing", async () => {
+      caller = "free";
+      await t.db
+        .insert(schema.appTrials)
+        .values({ userId: "free", startedAt: "2026-01-01", endsAt: "2026-01-15T00:00:00.000Z" });
       const { res, json } = await create();
       expect(res.status).toBe(402);
       expect(json).toEqual({ error: "plan_required" });

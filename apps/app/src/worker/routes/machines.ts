@@ -11,7 +11,7 @@ import * as usersRepo from "../repositories/users";
 
 // The caller's own bridge machines (Machines page). Mounted at
 // /api/me/machines behind the global session gate and plan gate. Creating a
-// machine needs a paid plan; listing and revoking never do, so a lapsed
+// machine needs a plan or the free trial (which it starts); listing and revoking never do, so a lapsed
 // subscriber can still see and cut off what they connected.
 export const machineRoutes = new Hono<{ Bindings: Env }>({ strict: false });
 
@@ -50,7 +50,7 @@ machineRoutes.post("/", async (c) => {
   const db = getDb(c.env.DB);
   const user = await usersRepo.findById(db, c.get("user").sub);
   if (!user) return c.json({ error: "Unauthorized" }, 401);
-  const billing = await billingService.billingFor(db, c.env, user);
+  const billing = await billingService.billingFor(db, c.env, user, { startTrial: true });
   if (!billing.entitled) return c.json({ error: "plan_required" }, 402);
 
   const { machine, token } = await machines.createMachine(db, user.id, name);

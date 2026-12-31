@@ -260,6 +260,13 @@
       "when": 1798127804304,
       "tag": "0036_automation_worktree",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1798727690574,
+      "tag": "0037_soft_amazoness",
+      "breakpoints": true
     }
   ]
 }

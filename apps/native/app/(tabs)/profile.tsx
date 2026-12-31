@@ -31,6 +31,7 @@ import { DIRECT_STATE_LABEL } from "@/lib/direct/describe";
 import { useDirect } from "@/lib/direct/use-direct";
 import { displayName } from "@/lib/format";
 import { OTA_ENABLED, useOtaUpdate, type OtaPhase } from "@/lib/ota";
+import { planSummary } from "@/lib/plan-products";
 import { AGENT_ALERTS_SUPPORTED, disableAgentAlerts } from "@/lib/push";
 import { endSession } from "@/lib/session";
 import { loadThemePref, saveThemePref, type ThemePref } from "@/lib/theme-pref";
@@ -108,6 +109,12 @@ export default function Profile() {
   };
 
   const name = me.data ? displayName(me.data) : "";
+  const billing = me.data?.billing;
+  const storePlan =
+    billing?.entitled && (billing.source === "apple" || billing.source === "google")
+      ? billing.source
+      : null;
+  const plan = me.data?.billing ? planSummary(me.data.billing) : null;
 
   return (
     <Screen>
@@ -140,6 +147,20 @@ export default function Profile() {
           />
         ))}
       </ListGroup>
+
+      {plan ? (
+        <>
+          <SectionTitle title="Plan" />
+          <ListGroup>
+            <ListRow
+              icon="card-outline"
+              title={plan}
+              chevron
+              onPress={() => router.push("/plan")}
+            />
+          </ListGroup>
+        </>
+      ) : null}
 
       <SectionTitle title="Notifications" />
       <ListGroup>
@@ -298,6 +319,13 @@ export default function Profile() {
             sign-in methods and API keys are erased. Workspaces you own pass to another member, or
             are deleted if you are the only one in them. This can't be undone.
           </Text>
+          {storePlan ? (
+            <Text style={styles.deleteBody}>
+              Your subscription is billed by{" "}
+              {storePlan === "apple" ? "the App Store" : "Google Play"} and keeps renewing until you
+              cancel it there.
+            </Text>
+          ) : null}
           <Input
             label={`Type ${DELETE_CONFIRMATION} to confirm`}
             value={confirmText}

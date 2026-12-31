@@ -821,6 +821,43 @@ export const billingSubscriptions = sqliteTable(
   ],
 );
 
+// Atur Cloud plans bought inside the app (App Store / Google Play). One row per
+// store subscription: `apple:<original transaction id>` or `google:<purchase
+// token>`. The store is the source of truth; services/storeBilling.ts mirrors it.
+export const storeSubscriptions = sqliteTable(
+  "store_subscriptions",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    source: text("source").notNull(),
+    productId: text("product_id").notNull(),
+    plan: text("plan").notNull(),
+    environment: text("environment"),
+    expiresAt: text("expires_at").notNull(),
+    // The store order the current period came from.
+    orderId: text("order_id"),
+    // When the store stated this (ISO, ms); older statements are dropped.
+    signedAt: text("signed_at").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("idx_store_subscriptions_user").on(table.userId),
+    index("idx_store_subscriptions_expiry").on(table.source, table.expiresAt),
+  ],
+);
+
+// The one free app trial of an account, started by its first use of the app.
+export const appTrials = sqliteTable("app_trials", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id, { onDelete: "cascade" }),
+  startedAt: text("started_at").notNull(),
+  endsAt: text("ends_at").notNull(),
+});
+
 // Atur Cloud waitlist: emails collected while checkout is closed
 // (ATUR_CHECKOUT_OPEN unset). One row per lower-cased email.
 export const waitlist = sqliteTable("waitlist", {

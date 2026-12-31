@@ -54,4 +54,7 @@ export type Env = {
   // "1" opens paid checkout (Solo/Team). Unset → pricing pages collect emails
   // into the waitlist instead (POST /public/waitlist).
   ATUR_CHECKOUT_OPEN?: string;
+  // Service account key JSON with access to the Play app: verifies plans bought
+  // through Google Play (/api/me/store/google). Unset → Play purchases answer 503.
+  GOOGLE_PLAY_SERVICE_ACCOUNT_JSON?: string;
 };
